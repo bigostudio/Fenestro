@@ -1,3 +1,15 @@
 # The frontend is a separate repository (github.com/bigostudio/Fenestro-Client) that is checked
 # out inside this folder for convenience. It must never be added to this (backend) repository.
 /Fenestro-Client/
+
+# Local-only files that must never be committed (2026-11-12): databases, backups, archives,
+# generated documents at the top level, OS/editor clutter.
+*.sqlite
+*.sqlite-*
+*.bak
+*.zip
+/*.docx
+/*.xlsx
+/*.pdf
+.DS_Store
+Thumbs.db

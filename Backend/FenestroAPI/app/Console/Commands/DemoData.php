@@ -21,7 +21,7 @@ use Illuminate\Support\Facades\DB;
  *   php artisan demo:data --remove  delete the demo data only
  *
  * - Refuses to run when APP_ENV=production.
- * - Leads: is_demo = 1, names tagged "[DEMO]", fictional numbers 90000-3xxxx. Every one of the 14
+ * - Leads: is_demo = 1, names tagged "[DEMO]", fictional numbers 90000-3xxxx. Every one of the 16
  *   statuses and every Red/Amber/Green state, with dates relative to TODAY (working days), so the
  *   colours stay correct whenever it is run. History is written through the real workflow.
  * - Referral partners: "[DEMO]" names with fictional numbers 90000-2000x (3 approved, 1 pending).
@@ -80,6 +80,8 @@ class DemoData extends Command
             $actions = Action::whereIn('id', $ids)->delete();
             // A demo partner is removed only when no real lead refers to it.
             $partners = $this->demoPartners()->get()->reject(fn (User $u) => Lead::where('referral_partner_id', $u->id)->exists());
+            // Commission payments are protected from partner deletion; demo partners' entries go with them.
+            \App\Models\PartnerCommissionPayment::whereIn('partner_id', $partners->pluck('id'))->delete();
             $partners->each->delete();
 
             return [$leads->count(), $actions, $partners->count()];
@@ -167,6 +169,11 @@ class DemoData extends Command
             ['9000030022', 'Pooja Verma', 'B2C', '9000020002', 'Akram', 8, [['ATT-1-NP', ['at' => -6]], ['MSRMT-ABRT-CL', ['at' => -2]]], 'Customer went with another vendor.'],
             ['9000030023', 'Old Town Traders', 'B2B', '9000020003', 'Ashu', 9, [['MSRMT-SCH', ['at' => -7, 'sched' => [-4, '10:00']]], ['MSRMT-ABRT-PV', ['at' => -3]]], 'Site outside our service area.'],
             ['9000030024', 'Gita Bhat', 'B2C', null, 'Aamir', 12, [['ATT-1-CALL-LATER', ['at' => -10]], ['MSRMT-ABRT-CL', ['at' => -6]]], 'Project postponed indefinitely.'],
+            // Quotation shared, waiting for the customer (status added 2026-11-12).
+            ['9000030027', 'Nandini Hegde', 'B2C', '9000020001', 'Arif', 8, [['MSRMT-SCH', ['at' => -6, 'sched' => [-4, '11:00']]], ['MSRMT-FULL', ['at' => -4, 'measured' => -4]], ['QUOTE-SHARED', ['at' => -1]]], 'Quotation sent; waiting for the customer.'],
+            // Final outcomes (2026-11-09): Won / Lost archive the lead.
+            ['9000030025', 'Kiran Kumar', 'B2C', '9000020002', 'Ashu', 11, [['MSRMT-SCH', ['at' => -9, 'sched' => [-7, '10:00']]], ['MSRMT-FULL', ['at' => -6, 'measured' => -6]], ['LEAD-WON', ['at' => -2]]], 'Order confirmed after the quotation.'],
+            ['9000030026', 'Ramesh Iyer', 'B2B', '9000020003', 'Faisal', 9, [['ATT-1-NP', ['at' => -7]], ['LEAD-LOST', ['at' => -3]]], 'Chose a cheaper aluminium option.'],
         ];
     }
 
@@ -242,9 +249,9 @@ class DemoData extends Command
         $tz = ActionHub::timezone();
         $now = CarbonImmutable::now($tz);
         $plan = [ // [phone, customer, project, type, assignee, days from today, time, status override]
-            ['9000040001', 'Ananya Rao', 'Whitefield 3BHK', 'Contact Lead', 'Ashu', 1, '11:00', null],
-            ['9000040002', 'Green Valley Villas', 'Villa 7', 'Measurements Scheduled', 'Aamir', 6, '10:30', null],
-            ['9000040003', 'Lotus Apartments', 'Tower B', 'Measurements Scheduled', 'Arif', 2, '10:00', null],
+            ['9000040001', 'Ananya Rao', 'Whitefield 3BHK', 'Task', 'Ashu', 1, '11:00', null],
+            ['9000040002', 'Green Valley Villas', 'Villa 7', 'Other', 'Aamir', 6, '10:30', null],
+            ['9000040003', 'Lotus Apartments', 'Tower B', 'Service', 'Arif', 2, '10:00', null],
             ['9000040004', 'Coastal Residency', 'Block C', 'Snag', 'Hadi', -2, '15:00', null],
             ['9000040005', 'Karthik Nair', 'Indiranagar flat', 'Installation', 'FMW', 12, '09:30', null],
             ['9000040006', 'Divya Shah', 'Koramangala villa', 'Service', 'Faisal', -5, '12:00', 'Completed'],
@@ -256,6 +263,7 @@ class DemoData extends Command
             $fields = [
                 'customer' => strtoupper(self::TAG.$customer), 'project' => strtoupper($project), 'phone' => $phone,
                 'description' => strtoupper('Demo appointment for the Action Hub walkthrough.'), 'action_type' => $type,
+                'action_other' => $type === 'Other' ? 'SITE VISIT' : null,
                 'scheduled_at' => $at, 'status' => $status, 'assigned_to' => $assignee, 'version' => 1, 'status_changed_at' => now(),
             ];
             $action = $this->demoActions()->where('phone', $phone)->first();

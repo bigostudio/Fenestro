@@ -4,6 +4,8 @@ namespace App\Models\OrderManagement;
 
 use App\Support\OrderManagement;
 use Illuminate\Database\Eloquent\Model;
+use App\Models\User;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Order extends Model
@@ -12,7 +14,7 @@ class Order extends Model
 
     protected $fillable = [
         'code', 'customer', 'project', 'phone', 'email', 'gstin', 'confirmed', 'installation_date', 'sft', 'rate', 'tax',
-        'written_off', 'remarks', 'statuses', 'completed_at', 'last_comm_change',
+        'written_off', 'written_off_amount', 'written_off_at', 'written_off_by', 'remarks', 'statuses', 'completed_at', 'last_comm_change',
         'last_comm_reset', 'created_by', 'updated_by',
     ];
 
@@ -26,11 +28,59 @@ class Order extends Model
         'completed_at'     => 'datetime',
         'last_comm_change' => 'datetime',
         'last_comm_reset'  => 'datetime',
+        'written_off_amount' => 'float',
+        'written_off_at'   => 'datetime',
     ];
 
     public function receipts(): HasMany
     {
         return $this->hasMany(OrderReceipt::class)->orderBy('position');
+    }
+
+    /** The admin who confirmed the write-off (audit). */
+    public function writtenOffBy(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'written_off_by');
+    }
+
+    // ── Written Off (financial status; separate from the project's completion) ──
+
+    /** Management decided the remaining balance will not be collected. The project itself may still be in progress. */
+    public function isWrittenOff(): bool
+    {
+        return $this->written_off === 'Yes';
+    }
+
+    /**
+     * The amount written off: the invoice balance not received (invoice − net receipts).
+     * Never a payment — received stays the money actually collected, so
+     * received + written off = the project amount. 0 when not written off.
+     */
+    public function writtenOffAmount(): float
+    {
+        return $this->isWrittenOff() ? $this->balanceBeforeClosing() : 0.0;
+    }
+
+    /** Write Off is offered for projects with money still due that are not aborted or already written off. */
+    public function canWriteOff(): bool
+    {
+        return ! $this->isWrittenOff() && ! $this->isAborted() && $this->outstanding() > 0;
+    }
+
+    /** Money still to be collected (collection targets, reminders, CNS): balance due and not archived. Written-off projects never count. */
+    public function isCollectible(): bool
+    {
+        return $this->outstanding() > 0 && ! $this->isArchived();
+    }
+
+    /** Archive category for an archived project: ABORTED, WRITTEN OFF, or COMPLETED (fully paid). */
+    public function archiveCategory(): ?string
+    {
+        if (! $this->isArchived()) {
+            return null;
+        }
+
+        return $this->isAborted() ? 'ABORTED' : ($this->isWrittenOff() ? 'WRITTEN OFF' : 'COMPLETED');
     }
 
     // ── Payment maths: identical to the dashboard's total()/invoice()/received()/outstanding() ──
@@ -195,7 +245,7 @@ class Order extends Model
             ];
         }
         if ($this->written_off === 'Yes' && $balance > 0) {
-            $rows[] = ['date' => '', 'transaction' => 'Adjustment', 'details' => 'Balance written off', 'amount' => -$balance, 'payment' => null, 'balance' => 0.0];
+            $rows[] = ['date' => $this->written_off_at?->timezone('Asia/Kolkata')->format('Y-m-d') ?? '', 'transaction' => 'Adjustment', 'details' => 'Balance written off', 'amount' => -$balance, 'payment' => null, 'balance' => 0.0];
             $balance = 0.0;
         }
         if ($this->isAborted() && $balance > 0) {
@@ -257,7 +307,15 @@ class Order extends Model
             'outstanding'     => $this->outstanding(),
             'abort_write_off' => $this->abortWriteOff(), // unpaid balance written off on PROJECT ABORT
             'payment_status'  => $this->paymentStatus(),
-            'written_off'     => $this->written_off === 'Yes',
+            'written_off'     => $this->isWrittenOff(),
+            'written_off_amount' => $this->writtenOffAmount(),        // never counted as received
+            'written_off_recorded' => $this->isWrittenOff() ? $this->written_off_amount : null, // balance when the admin confirmed
+            'written_off_at'  => $this->isWrittenOff() ? OrderManagement::iso($this->written_off_at) : null,
+            'written_off_by'  => $this->isWrittenOff() ? $this->writtenOffBy?->name : null,
+            'can_write_off'   => $this->canWriteOff(),
+            'collectible'     => $this->isCollectible(),
+            'archive_category' => $this->archiveCategory(),
+            'completed_at'    => OrderManagement::iso($this->completed_at),
             'completed'       => $this->isCompleted(),
             'archived'        => $this->isArchived(),
             'aborted'         => $this->isAborted(),
@@ -314,10 +372,14 @@ class Order extends Model
         return $this->isAborted() || ($this->isCompleted() && $this->outstanding() <= 0);
     }
 
-    /** Shown in Receivables: money still due and not archived. */
+    /**
+     * Shown in Receivables: money still due, or written off while the project is
+     * still in progress (kept for operational tracking at ₹0 collectible until it
+     * is completed, when it moves to the Archive as WRITTEN OFF). Never archived.
+     */
     public function isReceivable(): bool
     {
-        return $this->outstanding() > 0 && ! $this->isArchived();
+        return ! $this->isArchived() && ($this->outstanding() > 0 || $this->isWrittenOff());
     }
 
     /** Shape used by the dashboard's `orders` array. */

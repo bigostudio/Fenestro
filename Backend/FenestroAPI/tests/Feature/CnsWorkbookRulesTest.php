@@ -272,11 +272,14 @@ class CnsWorkbookRulesTest extends TestCase
             'receipts' => [['date' => '2026-10-02', 'amount' => 30000, 'notes' => 'ADV'], ['date' => '2026-10-09', 'amount' => 20000, 'notes' => 'P1']]]);
         $this->createOrder(['id' => 'PV-2610-002', 'statuses' => $this->eight(['comm' => 'QSHARE']), 'receipts' => []]);       // active, nothing paid
         $this->createOrder(['id' => 'PV-2610-003', 'receipts' => [['date' => '2026-10-02', 'amount' => 118000, 'notes' => 'FULL']]]); // fully paid → excluded
-        $this->createOrder(['id' => 'PV-2610-004', 'writtenOff' => 'Yes']);                                                        // written off → excluded
+        $this->createOrder(['id' => 'PV-2610-004']);
+        Order::where('code', 'PV-2610-004')->update(['written_off' => 'Yes']); // written off, still in progress → listed at ₹0 collectible (2026-11-12 rule)
 
         $res = $this->withToken($this->token)->getJson('/api/admin/order-management/receivables')->assertOk();
         $rows = collect($res->json('data'))->keyBy('id');
-        $this->assertSame(['PV-2610-002', 'PV-2610-001'], $rows->keys()->all());
+        $this->assertSame(['PV-2610-004', 'PV-2610-002', 'PV-2610-001'], $rows->keys()->all());
+        $this->assertEquals(0, $rows['PV-2610-004']['outstanding']);
+        $this->assertSame('WRITTEN OFF', $rows['PV-2610-004']['payment_status']);
         $r = $rows['PV-2610-001'];
         $this->assertEquals(118000, $r['invoice']);
         $this->assertEquals(30000, $r['advance']);

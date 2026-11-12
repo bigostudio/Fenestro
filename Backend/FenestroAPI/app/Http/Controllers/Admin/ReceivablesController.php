@@ -21,13 +21,15 @@ use Illuminate\Http\Request;
 class ReceivablesController extends Controller
 {
     /**
-     * Every project with an outstanding balance > 0 (written-off orders owe
-     * nothing, so they're excluded). Aborted projects are archived and are
-     * listed (with any balance) in the Archive instead.
+     * Every project with an outstanding balance > 0, plus written-off projects
+     * still in progress (Order::isReceivable): they stay listed at ₹0 collectible
+     * until completed, then move to the Archive as WRITTEN OFF. Aborted projects
+     * are archived and are listed (with any balance) in the Archive instead.
+     * 'total' is the collectible outstanding only; written-off amounts are separate.
      */
     public function index(): JsonResponse
     {
-        $rows = Order::with('receipts')->orderByDesc('id')->get()
+        $rows = Order::with(['receipts', 'writtenOffBy'])->orderByDesc('id')->get()
             ->filter(fn (Order $o) => $o->isReceivable())
             ->map(fn (Order $o) => $o->receivableSummary())
             ->values();
@@ -35,6 +37,7 @@ class ReceivablesController extends Controller
         return response()->json([
             'data'             => $rows,
             'total'            => round($rows->sum('outstanding'), 2),
+            'written_off_total' => round($rows->sum('written_off_amount'), 2),
             'statement_drafts' => (bool) config('cns.whatsapp.statement_drafts_enabled'),
         ]);
     }

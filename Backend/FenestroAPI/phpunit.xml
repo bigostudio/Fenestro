@@ -35,5 +35,7 @@
         <env name="PULSE_ENABLED" value="false"/>
         <env name="TELESCOPE_ENABLED" value="false"/>
         <env name="NIGHTWATCH_ENABLED" value="false"/>
+        <!-- Never carry a local .env TV display key into the test database (2026_11_11 migration). -->
+        <env name="OPS_DISPLAY_KEY" value="" force="true"/>
     </php>
 </phpunit>

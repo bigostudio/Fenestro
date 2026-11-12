@@ -29,7 +29,18 @@ final class LeadWorkflow
 
     public const FULL = 'MSRMT-FULL';
 
+    /** Quotation shared, waiting for the customer's response (2026-11-12): green, no timer. */
+    public const QUOTE_SHARED = 'QUOTE-SHARED';
+
     public const ABORTS = ['MSRMT-ABRT-CL', 'MSRMT-ABRT-PV'];
+
+    /** Final referral outcome set by the office (2026-11-09). Never marks a project completed. */
+    public const WON = 'LEAD-WON';
+
+    public const LOST = 'LEAD-LOST';
+
+    /** Statuses that move a lead to the Archived tab: Won, Lost and the aborts ("Project Abort"). */
+    public const ARCHIVING = [...self::ABORTS, self::WON, self::LOST];
 
     public const ACTIVE = 'active';
 
@@ -84,7 +95,7 @@ final class LeadWorkflow
         $code = (string) $lead->status_code;
         $today = CarbonImmutable::instance($now ?? now())->setTimezone(self::timezone())->startOfDay();
 
-        if ($lead->lifecycle === self::ARCHIVED || in_array($code, self::ABORTS, true)) {
+        if ($lead->lifecycle === self::ARCHIVED || in_array($code, self::ARCHIVING, true)) {
             return ['rag' => 'neutral', 'message' => 'Archived'];
         }
         if ($code === self::NO_RESPONSE_CLOSE || $lead->lifecycle === self::CLOSED) {
@@ -106,6 +117,9 @@ final class LeadWorkflow
             return $within <= (int) config('leads.get_ready_working_days', 2)
                 ? ['rag' => 'amber', 'message' => self::GET_READY]                // includes the scheduled date itself
                 : ['rag' => 'green', 'message' => null];
+        }
+        if ($code === self::QUOTE_SHARED) {
+            return ['rag' => 'green', 'message' => null];
         }
         if ($code === self::FULL) {
             if (! $lead->measured_at) {
@@ -143,7 +157,7 @@ final class LeadWorkflow
             $code === self::RECEIVED => 'new',
             in_array($code, self::ATTEMPTS, true) => 'contacted',
             in_array($code, self::SCHEDULED, true) => 'scheduled',
-            $code === self::FULL => 'completed',
+            $code === self::FULL, $code === self::QUOTE_SHARED => 'completed', // partners see "Measured"
             default => null, // aborted: the legacy column keeps its last value
         };
     }
@@ -216,9 +230,28 @@ final class LeadWorkflow
             $lead->updated_by = $by?->id;
             $lead->created_at = $now;
             $lead->updated_at = $now;
+            // Commission (₹/SFT) for this referral: an explicit rate from the office, otherwise the partner's
+            // offer that applies today; none when the partner has no offer. Stored on the lead, so later offers
+            // never change it.
+            $default = PartnerCommission::defaultFor($lead->referral_partner_id, $now);
+            if (isset($in['commission_rate']) && $in['commission_rate'] !== '') {
+                $lead->commission_rate = round((float) $in['commission_rate'], 2);
+            } else {
+                $lead->commission_rate = $default['commission_rate'];
+                $lead->offer_assignment_id = $default['offer_assignment_id'];
+            }
+            if (isset($in['eligible_sft_override']) && $in['eligible_sft_override'] !== '') {
+                $lead->eligible_sft_override = round((float) $in['eligible_sft_override'], 2);
+            }
             $lead->save();
 
-            self::log($lead, 'created', $by, ['new_status' => self::RECEIVED, 'new_assignee' => $lead->assigned_to], $now);
+            self::log($lead, 'created', $by, ['new_status' => self::RECEIVED, 'new_assignee' => $lead->assigned_to,
+                'details' => array_filter(['commission_rate' => $lead->commission_rate !== null ? (float) $lead->commission_rate : null,
+                    'rate_from_offer' => $lead->offer_assignment_id ? true : null])], $now);
+            if (! empty($in['order_code'])) {
+                PartnerCommission::linkOrder($lead, (string) $in['order_code']);
+                self::log($lead, 'project_linked', $by, ['details' => ['project' => (string) $in['order_code']]], $now);
+            }
 
             return $lead;
         });
@@ -261,6 +294,29 @@ final class LeadWorkflow
             if (array_key_exists('notes', $in)) {
                 $l->notes = self::cleanNotes($in['notes']);
             }
+            // Commission terms of this referral (office only). Status changes never touch them.
+            $commission = [];
+            foreach (['commission_rate', 'eligible_sft_override'] as $f) {
+                if (array_key_exists($f, $in)) {
+                    $new = $in[$f] === null || $in[$f] === '' ? null : round((float) $in[$f], 2);
+                    $prev = $l->{$f} === null ? null : (float) $l->{$f};
+                    if ($prev !== $new) {
+                        $commission[$f] = [$prev, $new];
+                        $l->{$f} = $new;
+                        if ($f === 'commission_rate') {
+                            $l->offer_assignment_id = null; // set by hand now, not from an offer
+                        }
+                    }
+                }
+            }
+            $link = null;
+            if (array_key_exists('order_code', $in)) {
+                $current = \App\Models\OrderManagement\Order::where('lead_id', $l->id)->value('code');
+                $wanted = $in['order_code'] !== null && trim((string) $in['order_code']) !== '' ? trim((string) $in['order_code']) : null;
+                if ($current !== $wanted) {
+                    $link = PartnerCommission::linkOrder($l, $wanted);
+                }
+            }
 
             $code = (string) ($in['status_code'] ?? $l->status_code);
             $l->status_code = $code;
@@ -282,7 +338,7 @@ final class LeadWorkflow
                 if ($l->lifecycle !== self::CLOSED) {
                     [$l->lifecycle, $l->closure_reason, $l->closed_at, $event] = [self::CLOSED, (string) config('leads.closed_no_response'), $now, 'closed'];
                 }
-            } elseif (in_array($code, self::ABORTS, true)) {
+            } elseif (in_array($code, self::ARCHIVING, true)) { // Won, Lost, Abort → Archived (history kept)
                 if ($l->lifecycle !== self::ARCHIVED) {
                     [$l->lifecycle, $l->closure_reason, $l->closed_at, $event] = [self::ARCHIVED, self::label($code), $now, 'archived'];
                 }
@@ -314,6 +370,12 @@ final class LeadWorkflow
             }
             if ($changed) {
                 self::log($l, 'edited', $by, ['details' => ['fields' => $changed]], $now);
+            }
+            if ($commission) {
+                self::log($l, 'commission_updated', $by, ['details' => $commission], $now);
+            }
+            if ($link) {
+                self::log($l, $link[1] ? 'project_linked' : 'project_unlinked', $by, ['details' => ['from' => $link[0], 'project' => $link[1]]], $now);
             }
 
             return $l;
@@ -358,7 +420,8 @@ final class LeadWorkflow
 
     public static function query(string $tab, ?string $search = null): Builder
     {
-        $q = Lead::query()->with(['partner:id,name,phone,company', 'measurement:id,lead_id,status']);
+        $q = Lead::query()->with(['partner:id,name,phone,company', 'measurement:id,lead_id,status', 'order.receipts'])
+            ->withSum(['commissionPayments as commission_received' => fn ($p) => $p->where('status', \App\Models\PartnerCommissionPayment::PAID)], 'amount');
         match ($tab) {
             'closed' => $q->where('lifecycle', self::CLOSED),
             'archived' => $q->where('lifecycle', self::ARCHIVED),
@@ -423,6 +486,8 @@ final class LeadWorkflow
             'measurement_status' => $l->measurement?->status,
             'created_at' => $l->created_at?->toIso8601String(),
             'updated_at' => $l->updated_at?->toIso8601String(),
+            'offer_assignment_id' => $l->offer_assignment_id,
+            'commission' => PartnerCommission::summary($l),
         ];
     }
 

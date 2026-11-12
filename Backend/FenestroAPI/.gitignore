@@ -22,3 +22,16 @@
 Homestead.json
 Homestead.yaml
 Thumbs.db
+
+# Local environment files: only .env.example is committed.
+.env.*
+!.env.example
+# Local databases, dumps and backups.
+*.sqlite
+*.sqlite-*
+*.sql
+*.dump
+*.bak
+# Generated output.
+/coverage
+/storage/framework/cache/laravel-excel

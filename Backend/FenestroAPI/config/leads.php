@@ -6,7 +6,7 @@
 |--------------------------------------------------------------------------
 |
 | Status codes are stored in leads.status_code; the label is what users see.
-| Exactly these 14, in this order (MSRMT-READY is intentionally not offered).
+| Exactly these 17, in this order (MSRMT-READY is intentionally not offered).
 | Do not rename a code: stored leads and their history would stop matching.
 |
 | RAG (App\Support\LeadWorkflow::rag), calculated on the server from the stored
@@ -17,7 +17,9 @@
 |                               Red: from the calendar day after the scheduled date
 |   MSRMT-FULL                  Green until 2 working days after the measurement date, then Red
 |                               with "Discuss quotation with Customer"
-|   MSRMT-ABRT-CL / -PV         archived (neutral)
+|   QUOTE-SHARED                Green — quotation shared, waiting for the customer's response (no timer; added 2026-11-12)
+|   MSRMT-ABRT-CL / -PV         archived (neutral) — "Project Abort"; a Lost referral for partners
+|   LEAD-WON / LEAD-LOST        archived (neutral) — final outcome of the referral (Won / Lost)
 |
 | Working days: Monday–Friday (`weekly_off` = Sunday 0, Saturday 6) minus the company
 | holidays in Action Hub → Working calendar (table action_hub_holidays).
@@ -34,11 +36,15 @@ return [
         'ATT-3-CALL-LATER'    => 'Attempt 3 - Request to Call Later',
         'MSRMT-SCH'           => 'Scheduled for Measurement',
         'MSRMT-FULL'          => 'Measurement Taken - Full',
+        'QUOTE-SHARED'        => 'Quotation Shared - Requesting your response',
         'MSRMT-INC'           => 'Measurement Taken - Incomplete',
         'MSRMT-DLY-RESCLD-ID' => 'Measurement Delayed & Rescheduled - Internal Delay',
         'MSRMT-DLY-RESCLD-CD' => 'Measurement Delayed & Rescheduled - Client Delay',
         'MSRMT-ABRT-CL'       => 'Abort - Client',
         'MSRMT-ABRT-PV'       => 'Abort - Prestige Ventures',
+        // Final outcome (added 2026-11-09): both archive the lead, like the aborts above.
+        'LEAD-WON'            => 'Won',
+        'LEAD-LOST'           => 'Lost',
     ],
 
     // Lead ID: PREFIX-YYMM-NNN, its own monthly serial (business time zone), never reused.

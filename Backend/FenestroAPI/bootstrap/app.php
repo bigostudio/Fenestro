@@ -17,6 +17,7 @@ return Application::configure(basePath: dirname(__DIR__))
             'internal'          => \App\Http\Middleware\InternalAccessMiddleware::class,
             'approved_partner'  => \App\Http\Middleware\ApprovedPartnerMiddleware::class,
             'partner_session'   => \App\Http\Middleware\EnsureTemporaryAccessIsLive::class,
+            'ops_display'       => \App\Http\Middleware\OpsDisplayKey::class, // Operations Dashboard TV key
         ]);
 
         // Access checks run before route-model binding, so a caller who is refused gets the same

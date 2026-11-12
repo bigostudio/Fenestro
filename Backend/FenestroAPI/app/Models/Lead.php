@@ -37,7 +37,26 @@ class Lead extends Model
         'to_customer'  => 'boolean',
         'is_demo'      => 'boolean',
         'version'      => 'integer',
+        'commission_rate'       => 'decimal:2',
+        'eligible_sft_override' => 'decimal:2',
     ];
+
+    /** The Customer & Orders project this referral became (one project per referral). */
+    public function order(): HasOne
+    {
+        return $this->hasOne(\App\Models\OrderManagement\Order::class, 'lead_id');
+    }
+
+    /** Commission paid to the referral partner for this lead (see App\Support\PartnerCommission). */
+    public function commissionPayments(): HasMany
+    {
+        return $this->hasMany(PartnerCommissionPayment::class);
+    }
+
+    public function offerAssignment(): \Illuminate\Database\Eloquent\Relations\BelongsTo
+    {
+        return $this->belongsTo(PartnerOfferAssignment::class, 'offer_assignment_id');
+    }
 
     public function partner(): BelongsTo
     {

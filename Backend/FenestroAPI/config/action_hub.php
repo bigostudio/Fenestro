@@ -36,13 +36,13 @@ return [
     // Dropdown options — spelling exactly as requested (2026-10-31).
     // These are the values stored in action_hub_actions.action_type and used by
     // validation and filters. Do not rename them, or existing records stop matching.
-    'actions' => ['Snag', 'Service', 'Task', 'Contact Lead', 'Measurements Scheduled', 'Installation', 'Other'],
+    // The five action types (Contact Lead and Measurements Scheduled were removed on 2026-11-10).
+    'actions' => ['Snag', 'Service', 'Task', 'Installation', 'Other'],
 
     // Text shown for a stored value (page, filters, reports). The renames were
     // requested 2026-11-01. Actions not listed are shown as stored. A save that
     // sends a label instead of the value is accepted and stored as the value.
     'action_labels' => [
-        'Measurements Scheduled' => 'Scheduled Measurements',
         'Installation' => 'Scheduled Installation',
     ],
     // "Assigned To": exactly these seven names (spelling, capitals and order requested 2026-11-01).
@@ -53,15 +53,14 @@ return [
 
     // Service tickets + WhatsApp messages (requested 2026-11-01). Only these stored action
     // values get a ticket, once, when the action is saved (App\Support\ActionHubWhatsapp).
-    // Ticket: PREFIX-YYMM-NNN with ONE serial shared by all four prefixes per month
-    // (Asia/Kolkata), e.g. PV-SG-2611-001, then PV-SV-2611-002, PV-MSRMT-2611-003.
+    // Ticket: PREFIX-YYMM-NNN with ONE serial shared by all the prefixes per month
+    // (Asia/Kolkata), e.g. PV-SG-2611-001, then PV-SV-2611-002, PV-INSTL-2611-003.
     // Sending uses the WhatsApp Cloud API settings in config/services.php
     // (WHATSAPP_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_SENDING_ENABLED).
     'whatsapp' => [
         'tickets' => [
             'Snag' => ['prefix' => 'PV-SG', 'service' => 'Snag'],
             'Service' => ['prefix' => 'PV-SV', 'service' => 'Service'],
-            'Measurements Scheduled' => ['prefix' => 'PV-MSRMT', 'service' => 'Measurement'],
             'Installation' => ['prefix' => 'PV-INSTL', 'service' => 'Installation'],
         ],
 
@@ -83,8 +82,8 @@ return [
         // The messages, wording as requested 2026-11-01. The admin chooses one in Send WhatsApp;
         // nothing is sent automatically. Placeholders: {customer_name} {service_type} {ticket_no}
         // {date} {time} (current appointment, business time zone) {feedback_link} {message}.
-        // The first nine are for ticket actions (Snag, Service, Scheduled Measurements, Scheduled
-        // Installation); 'general' is for Task, Contact Lead and Other (no ticket).
+        // The first nine are for ticket actions (Snag, Service, Scheduled Installation);
+        // 'general' is for Task and Other (no ticket).
         'templates' => [
             'request_received' => [
                 'label' => 'Request Received',
@@ -140,7 +139,7 @@ return [
                 'params' => ['customer_name', 'service_type', 'ticket_no'],
                 'meta' => env('WHATSAPP_AH_TEMPLATE_CANCELLED_INTERNAL'),
             ],
-            // Task, Contact Lead and Other: a one-line message the admin types (shown in the
+            // Task and Other: a one-line message the admin types (shown in the
             // preview exactly as sent). No ticket.
             'general' => [
                 'label' => 'General Message',

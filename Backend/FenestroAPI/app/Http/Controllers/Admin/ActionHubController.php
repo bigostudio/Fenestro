@@ -88,7 +88,7 @@ class ActionHubController extends Controller
      * Send WhatsApp (also used to retry): sends the message the admin chose (`template`; default
      * Request Received for ticket actions, General Message otherwise) for a SAVED action to that
      * action's own phone number. This is the only place a message is sent; Submit only saves.
-     * The body carries the ticket number the user confirmed (none for Task / Contact Lead /
+     * The body carries the ticket number the user confirmed (none for Task /
      * Other), the action `version` / `scheduled_at` they reviewed (the send is refused if the
      * action changed since) and, for a General Message, its `message`. A destination number is
      * never accepted from the browser. Messages that state a fact need `confirmed`. An accepted
@@ -217,7 +217,8 @@ class ActionHubController extends Controller
             $request->merge(['action_type' => ActionHub::actionValue($request->input('action_type'))]);
         }
         try {
-            $in = $request->validate(self::rules($action !== null), [
+            $in = $request->validate(self::rules($action), [
+                'action_type.in' => 'Choose an action from the list ('.implode(', ', array_map(fn ($v) => ActionHub::actionLabel($v), config('action_hub.actions'))).').',
                 'phone.regex' => 'Enter a valid 10-digit Indian mobile number.',
                 'scheduled_at.date_format' => 'Choose a valid scheduled date and time.',
                 'action_other.required_if' => 'Describe the action when "Other" is selected.',
@@ -260,8 +261,10 @@ class ActionHubController extends Controller
         ], $action || $result['replayed'] ? 200 : 201);
     }
 
-    private static function rules(bool $updating): array
+    private static function rules(?Action $action): array
     {
+        $updating = $action !== null;
+
         return [
             'customer' => ['required', 'string', 'max:255', self::NO_HTML],
             'project' => ['required', 'string', 'max:255', self::NO_HTML],

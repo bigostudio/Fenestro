@@ -83,7 +83,7 @@ class AdminReports
         $inventory = self::allInventory();
         $active = $orders->reject->isCompleted();
         $short = $inventory->filter->isShort();
-        $receivables = $orders->filter->isReceivable()->sortByDesc(fn (Order $o) => $o->outstanding())->values();
+        $receivables = $orders->filter->isCollectible()->sortByDesc(fn (Order $o) => $o->outstanding())->values();
 
         // Same six months as the Command Center's order intake chart.
         $months = collect(range(5, 0))->map(fn (int $k) => now()->startOfMonth()->subMonthsNoOverflow($k));
@@ -194,7 +194,7 @@ class AdminReports
         ];
     }
 
-    // ── C. CNS Dashboard ───────────────────────────────────────────────
+    // ── C. Production Readiness & Control (formerly CNS Dashboard) ───────────────────────────────────────────────
 
     private static function cns(array $params): array
     {
@@ -247,7 +247,7 @@ class AdminReports
         })->all();
 
         return [
-            'title' => 'CNS Dashboard Report',
+            'title' => 'Production Readiness & Control Report',
             'description' => 'Communication and readiness status, stock alerts and follow-ups per project.',
             'filters' => self::filterList($q, ['View' => $view]),
             'summary' => [
@@ -363,27 +363,32 @@ class AdminReports
             ->values();
         $rows = $orders->map->receivableSummary();
         $sum = fn (string $k) => round($rows->sum($k), 2);
+        $writtenOff = $rows->where('written_off', true);
 
         return [
             'title' => 'Receivables Report',
             'description' => 'Projects with payment still due: amounts, receipts and outstanding balances.',
             'filters' => self::filterList($q, ['Show' => $filter === 'all' ? 'All with money due' : ($filter === 'completed' ? 'Completed only' : 'Active (not completed)')]),
             'summary' => [
-                self::stat('Projects with money due', $rows->count()),
+                self::stat('Projects with money due', $rows->where('collectible', true)->count()),
                 self::stat('Invoice value', $sum('invoice'), 'money'),
                 self::stat('Received', $sum('received'), 'money'),
                 self::stat('Total outstanding', $sum('outstanding'), 'money'),
-                self::stat('Completed, still due', $rows->where('completed', true)->count()),
+                self::stat('Completed, still due', $rows->where('completed', true)->where('collectible', true)->count()),
+                // Written off while still in progress: kept here at ₹0 collectible until completed (never counted as received).
+                self::stat('Written off – in progress', $writtenOff->count()),
+                self::stat('Amount written off', round($writtenOff->sum('written_off_amount'), 2), 'money'),
             ],
             'sections' => [
                 self::section('Receivables', 'Receivables', [
                     self::col('id', 'Project ID'), self::col('customer', 'Customer'), self::col('project', 'Project'), self::col('phone', 'Phone'),
                     self::col('confirmed', 'Confirmed', 'date'), self::col('invoice', 'Project amount', 'money'), self::col('advance', 'Advance', 'money'),
                     self::col('partial', 'Other payments', 'money'), self::col('refunded', 'Refunded', 'money'), self::col('received', 'Received (net)', 'money'),
+                    self::col('written_off_amount', 'Written off', 'money'),
                     self::col('outstanding', 'Outstanding', 'money'), self::col('payment_status', 'Payment status'), self::col('status', 'Project status'),
-                ], $orders->map(fn (Order $o) => array_intersect_key($o->receivableSummary(), array_flip(['id', 'customer', 'project', 'phone', 'confirmed', 'invoice', 'advance', 'partial', 'refunded', 'received', 'outstanding', 'payment_status']))
+                ], $orders->map(fn (Order $o) => array_intersect_key($o->receivableSummary(), array_flip(['id', 'customer', 'project', 'phone', 'confirmed', 'invoice', 'advance', 'partial', 'refunded', 'received', 'written_off_amount', 'outstanding', 'payment_status']))
                     + ['status' => $o->projectStatusLabel()])->all(),
-                    ['invoice' => $sum('invoice'), 'advance' => $sum('advance'), 'partial' => $sum('partial'), 'refunded' => $sum('refunded'), 'received' => $sum('received'), 'outstanding' => $sum('outstanding')],
+                    ['invoice' => $sum('invoice'), 'advance' => $sum('advance'), 'partial' => $sum('partial'), 'refunded' => $sum('refunded'), 'received' => $sum('received'), 'written_off_amount' => $sum('written_off_amount'), 'outstanding' => $sum('outstanding')],
                     'No projects match this search or filter.'),
                 self::paymentHistory($orders),
             ],
@@ -403,20 +408,23 @@ class AdminReports
             ->values();
         $rows = $orders->map(fn (Order $o) => [
             'id' => $o->code, 'customer' => OrderManagement::upper($o->customer), 'project' => OrderManagement::upper($o->project), 'confirmed' => self::ymd($o->confirmed),
-            'archived_on' => OrderManagement::iso($o->completed_at), 'outcome' => $o->isAborted() ? 'Aborted' : 'Completed – fully paid',
+            'archived_on' => OrderManagement::iso($o->completed_at),
+            'outcome' => ['ABORTED' => 'Aborted', 'WRITTEN OFF' => 'Completed – written off', 'COMPLETED' => 'Completed – fully paid'][$o->archiveCategory()] ?? '—',
             'payment_status' => $o->paymentStatus(), 'invoice' => $o->invoiceAmount(), 'payments' => $o->paymentsAmount(),
             'refunded' => $o->refundedAmount(), 'refund_status' => $o->isAborted() ? $o->refundStatus() : '—',
-            'received' => $o->receivedAmount(), 'write_off' => $o->abortWriteOff(), 'outstanding' => $o->outstanding(),
+            'received' => $o->receivedAmount(), 'write_off' => $o->abortWriteOff(), 'written_off' => $o->writtenOffAmount(),
+            'written_off_at' => $o->isWrittenOff() ? OrderManagement::iso($o->written_off_at) : null, 'outstanding' => $o->outstanding(),
         ]);
         $sum = fn (string $k) => round($rows->sum($k), 2);
 
         return [
             'title' => 'Archive Report',
-            'description' => 'Archived projects: PROJECT ABORT, or PROJECT COMPLETED and fully paid.',
+            'description' => 'Archived projects: PROJECT ABORT, or PROJECT COMPLETED and fully paid or written off.',
             'filters' => self::filterList($q, []),
             'summary' => [
                 self::stat('Archived projects', $rows->count()),
-                self::stat('Completed – fully paid', $orders->reject->isAborted()->count()),
+                self::stat('Completed – fully paid', $orders->filter(fn (Order $o) => $o->archiveCategory() === 'COMPLETED')->count()),
+                self::stat('Completed – written off', $orders->filter(fn (Order $o) => $o->archiveCategory() === 'WRITTEN OFF')->count()),
                 self::stat('Aborted', $orders->filter->isAborted()->count()),
                 self::stat('Invoice value', $sum('invoice'), 'money'),
                 self::stat('Received (net)', $sum('received'), 'money'),
@@ -427,10 +435,11 @@ class AdminReports
                     self::col('confirmed', 'Confirmed', 'date'), self::col('archived_on', 'Archived on', 'datetime'), self::col('outcome', 'Outcome'),
                     self::col('payment_status', 'Payment status'), self::col('invoice', 'Project amount', 'money'), self::col('payments', 'Payments', 'money'),
                     self::col('refunded', 'Refunded', 'money'), self::col('refund_status', 'Refund status'), self::col('received', 'Received (net)', 'money'),
-                    self::col('write_off', 'Abort write-off', 'money'), self::col('outstanding', 'Outstanding', 'money'),
+                    self::col('write_off', 'Abort write-off', 'money'), self::col('written_off', 'Amount written off', 'money'),
+                    self::col('written_off_at', 'Written off on', 'datetime'), self::col('outstanding', 'Outstanding', 'money'),
                 ], $rows->all(), [
                     'invoice' => $sum('invoice'), 'payments' => $sum('payments'), 'refunded' => $sum('refunded'),
-                    'received' => $sum('received'), 'write_off' => $sum('write_off'), 'outstanding' => $sum('outstanding'),
+                    'received' => $sum('received'), 'write_off' => $sum('write_off'), 'written_off' => $sum('written_off'), 'outstanding' => $sum('outstanding'),
                 ], 'No archived projects match this search.'),
             ],
         ];

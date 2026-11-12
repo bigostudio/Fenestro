@@ -44,7 +44,7 @@ class DemoDataTest extends TestCase
         $demo = Lead::where('is_demo', true)->orderBy('id')->get();
         $ids = $demo->pluck('lead_no', 'client_phone')->all();
 
-        // Coverage: all 14 statuses and every RAG state, closed and archived records.
+        // Coverage: all 16 statuses and every RAG state, closed and archived records.
         $this->assertGreaterThanOrEqual(20, $demo->count());
         $this->assertEqualsCanonicalizing(array_keys(LeadWorkflow::statuses()), $demo->pluck('status_code')->unique()->values()->all());
         $rags = $demo->map(fn (Lead $l) => LeadWorkflow::rag($l));
@@ -55,7 +55,7 @@ class DemoDataTest extends TestCase
             $this->assertContains($m, $rags->pluck('message')->all(), "no demo lead showing \"$m\"");
         }
         $this->assertSame(1, $demo->where('lifecycle', 'closed')->count());
-        $this->assertSame(3, $demo->where('lifecycle', 'archived')->count());
+        $this->assertSame(5, $demo->where('lifecycle', 'archived')->count()); // 2 aborts + Won + Lost + 1 abort after attempts
         $this->assertContains('green', $demo->where('status_code', 'MSRMT-FULL')->map(fn ($l) => LeadWorkflow::rag($l)['rag'])->all());
 
         // Validity: IDs, assignees, partners, schedules, completion dates, history, measurements.

@@ -89,8 +89,9 @@ class ActionHubTest extends TestCase
 
         $res = $this->api('GET', '/action-hub/actions')->assertOk();
         $this->assertSame([], $res->json('data'));
-        $this->assertSame(['Snag', 'Service', 'Task', 'Contact Lead', 'Measurements Scheduled', 'Installation', 'Other'], $res->json('config.actions')); // stored values
-        $this->assertSame(['Snag', 'Service', 'Task', 'Contact Lead', 'Scheduled Measurements', 'Scheduled Installation', 'Other'], array_values($res->json('config.action_labels'))); // shown
+        $this->assertSame(['Snag', 'Service', 'Task', 'Installation', 'Other'], $res->json('config.actions')); // stored values
+        $this->assertSame(['Snag', 'Service', 'Task', 'Scheduled Installation', 'Other'], array_values($res->json('config.action_labels'))); // shown
+        $this->assertArrayNotHasKey('retired_actions', $res->json('config'));
         $this->assertSame(['Ashu', 'Aamir', 'Arif', 'Faisal', 'FMW', 'Hadi', 'Akram'], $res->json('config.assignees'));
         $this->assertSame(['On Track', 'Get Ready', 'Delayed', 'Completed', 'Abort', 'Reschedule'], $res->json('config.statuses'));
     }
@@ -244,14 +245,11 @@ class ActionHubTest extends TestCase
     public function test_renamed_action_labels_keep_old_values_working(): void
     {
         $labels = $this->api('GET', '/action-hub/actions')->json('config.action_labels');
-        $this->assertSame('Scheduled Measurements', $labels['Measurements Scheduled']);
         $this->assertSame('Scheduled Installation', $labels['Installation']);
         $this->assertSame('Snag', $labels['Snag']);
 
         // The page sends the stored value; an API client may send the new label. Both are stored as the value.
-        $m = $this->create(['action_type' => 'Measurements Scheduled']);
         $i = $this->create(['action_type' => 'Scheduled Installation', 'scheduled_at' => '2026-11-20T10:00']);
-        $this->assertSame(['Measurements Scheduled', 'Scheduled Measurements'], [$m['action_type'], $m['action_label']]);
         $this->assertSame(['Installation', 'Scheduled Installation'], [$i['action_type'], $i['action_label']]);
         $this->assertSame('Installation', Action::find($i['id'])->action_type);
         $this->assertSame('Snag', $this->create(['action_type' => 'Snag', 'scheduled_at' => '2026-11-21T10:00'])['action_label']);
@@ -263,6 +261,30 @@ class ActionHubTest extends TestCase
         $r = $this->api('GET', '/reports/action-hub', ['action' => 'Installation'])->assertOk()->json();
         $this->assertSame(['Scheduled Installation'], array_column($r['sections'][0]['rows'], 'action'));
         $this->assertSame(['label' => 'Action', 'value' => 'Scheduled Installation'], $r['filters'][0]);
+    }
+
+    // ── The five action types (Contact Lead and Measurements Scheduled removed 2026-11-10) ─────
+
+    public function test_only_the_five_action_types_can_be_created_edited_or_filtered(): void
+    {
+        foreach (['Contact Lead', 'Measurements Scheduled', 'Scheduled Measurements'] as $type) {
+            $res = $this->api('POST', '/action-hub/actions', $this->payload(['action_type' => $type]))->assertStatus(422)->assertJsonValidationErrors('action_type');
+            $this->assertSame('Choose an action from the list (Snag, Service, Task, Scheduled Installation, Other).', $res->json('errors.action_type.0'));
+            $this->api('GET', '/action-hub/actions', ['action' => $type])->assertStatus(422)->assertJsonValidationErrors('action');
+        }
+        $this->assertSame(0, Action::count());
+        // Every remaining type works.
+        foreach (['Snag', 'Service', 'Task', 'Installation'] as $k => $type) {
+            $this->assertSame($type, $this->create(['action_type' => $type, 'scheduled_at' => '2026-11-2'.$k.'T10:00'])['action_type']);
+        }
+        $this->assertSame('Other', $this->create(['action_type' => 'Other', 'action_other' => 'Site visit', 'scheduled_at' => '2026-11-25T10:00'])['action_type']);
+
+        // An existing action cannot be changed to a removed type either.
+        $task = $this->create(['scheduled_at' => '2026-11-26T10:00']);
+        $this->submit($task, ['action_type' => 'Contact Lead'])->assertStatus(422)->assertJsonValidationErrors('action_type');
+        $this->submit($task, ['action_type' => 'Measurements Scheduled'])->assertStatus(422)->assertJsonValidationErrors('action_type');
+        $this->assertSame('Task', Action::find($task['id'])->action_type);
+        $this->submit($task, ['action_type' => 'Service'])->assertOk()->assertJsonPath('data.action_type', 'Service');
     }
 
     public function test_completed_and_aborted_actions_are_never_changed_automatically(): void

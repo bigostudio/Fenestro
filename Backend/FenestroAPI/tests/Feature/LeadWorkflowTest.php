@@ -130,7 +130,7 @@ class LeadWorkflowTest extends TestCase
 
     // ── Status dropdown ─────────────────────────────────────────────────
 
-    public function test_exactly_the_fourteen_statuses_in_order(): void
+    public function test_exactly_the_seventeen_statuses_in_order(): void
     {
         $statuses = $this->api('GET', '/config')->assertOk()->json('statuses');
 
@@ -144,11 +144,14 @@ class LeadWorkflowTest extends TestCase
             ['ATT-3-CALL-LATER', 'Attempt 3 - Request to Call Later'],
             ['MSRMT-SCH', 'Scheduled for Measurement'],
             ['MSRMT-FULL', 'Measurement Taken - Full'],
+            ['QUOTE-SHARED', 'Quotation Shared - Requesting your response'],
             ['MSRMT-INC', 'Measurement Taken - Incomplete'],
             ['MSRMT-DLY-RESCLD-ID', 'Measurement Delayed & Rescheduled - Internal Delay'],
             ['MSRMT-DLY-RESCLD-CD', 'Measurement Delayed & Rescheduled - Client Delay'],
             ['MSRMT-ABRT-CL', 'Abort - Client'],
             ['MSRMT-ABRT-PV', 'Abort - Prestige Ventures'],
+            ['LEAD-WON', 'Won'],
+            ['LEAD-LOST', 'Lost'],
         ], array_map(fn ($s) => [$s['code'], $s['label']], $statuses));
         $this->assertNotContains('MSRMT-READY', array_column($statuses, 'code'));
         $this->assertSame(['Ashu', 'Aamir', 'Arif', 'Faisal', 'FMW', 'Hadi', 'Akram'], $this->api('GET', '/config')->json('assignees')); // Action Hub list
@@ -410,6 +413,50 @@ class LeadWorkflowTest extends TestCase
         Lead::whereKey($lead['id'])->update(['is_demo' => true]);
         $r = $this->api('POST', '/'.$lead['id'].'/whatsapp', ['to_partner' => true, 'to_customer' => true])->assertOk()->json();
         $this->assertSame([null, null], array_column($r['recipients'], 'wa_number'));
+    }
+
+    public function test_quotation_shared_saves_with_history_stays_green_and_shows_everywhere(): void
+    {
+        $lead = $this->newLead();
+        $this->setStatus($lead, 'MSRMT-FULL', ['measured_at' => '2026-11-03T09:30'])->assertOk();
+        $this->setStatus($lead, 'QUOTE-SHARED')->assertOk()
+            ->assertJsonPath('data.status_code', 'QUOTE-SHARED')
+            ->assertJsonPath('data.status_label', 'Quotation Shared - Requesting your response');
+
+        $saved = Lead::find($lead['id']);
+        $this->assertSame(['QUOTE-SHARED', 'active', 'completed'], [$saved->status_code, $saved->lifecycle, $saved->status]);
+        $this->assertNotNull($saved->measured_at); // the measurement date is kept
+
+        // History: the change is recorded with both labels.
+        $events = $this->api('GET', '/'.$lead['id'].'/history')->assertOk()->json('data');
+        $change = collect($events)->firstWhere('new_status', 'Quotation Shared - Requesting your response');
+        $this->assertNotNull($change);
+        $this->assertSame('Measurement Taken - Full', $change['old_status']);
+
+        // Green with no message, today and weeks later (no timer).
+        $this->assertSame(['rag' => 'green', 'message' => null], $this->rag($lead['id']));
+        $this->travel(30)->days();
+        $this->assertSame(['rag' => 'green', 'message' => null], $this->rag($lead['id']));
+
+        // Lists: active and "In progress" tabs (not New / Measured / Closed / Archived); found by search.
+        $ids = fn (string $tab, string $q = '') => array_column($this->api('GET', '?tab='.$tab.($q !== '' ? '&q='.urlencode($q) : ''))->assertOk()->json('data'), 'id');
+        $this->assertContains($lead['id'], $ids('active'));
+        $this->assertContains($lead['id'], $ids('in_progress'));
+        foreach (['new', 'measured', 'closed', 'archived'] as $tab) {
+            $this->assertNotContains($lead['id'], $ids($tab), $tab);
+        }
+        $this->assertContains($lead['id'], $ids('active', $lead['lead_no']));
+
+        // Leads report row, and the referring partner sees the lead as Measured.
+        $rows = collect($this->withToken(auth('api')->login($this->admin))->getJson('/api/admin/reports/leads?status=active')->assertOk()->json('sections'))->firstWhere('title', 'Leads')['rows'];
+        $this->assertSame('QUOTE-SHARED — Quotation Shared - Requesting your response', collect($rows)->firstWhere('lead_no', $lead['lead_no'])['status']);
+        $this->assertSame('Measured', LeadWorkflow::partnerStatus($saved));
+
+        // Not red / amber, so it is not on the CNS Opportunity Progress Monitor; it can move on to Won.
+        $cns = \App\Support\CnsDashboard::build()['leads'];
+        $this->assertNotContains($lead['id'], array_merge(array_column($cns['red']->all(), 'id'), array_column($cns['orange']->all(), 'id')));
+        $this->setStatus($lead, 'LEAD-WON')->assertOk();
+        $this->assertSame('archived', Lead::find($lead['id'])->lifecycle);
     }
 
     public function test_the_leads_report_shows_each_status_shortcut_with_its_meaning(): void

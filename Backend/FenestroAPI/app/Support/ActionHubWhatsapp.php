@@ -15,11 +15,11 @@ use Illuminate\Support\Facades\DB;
 /**
  * Service tickets and their WhatsApp messages (config action_hub.whatsapp, requested 2026-11-01).
  *
- *  - Only Snag, Service, Scheduled Measurements and Scheduled Installation get a ticket,
+ *  - Only Snag, Service and Scheduled Installation get a ticket,
  *    assigned once inside the transaction that saves the action (on create, or on the first
  *    Submit of an older eligible action without one). Later edits never change it.
- *  - Ticket = PREFIX-YYMM-NNN. ONE serial per month (Asia/Kolkata) is shared by all four
- *    prefixes (counter row prefix "*"): PV-SG-2611-001, PV-SV-2611-002, PV-MSRMT-2611-003 …
+ *  - Ticket = PREFIX-YYMM-NNN. ONE serial per month (Asia/Kolkata) is shared by all the
+ *    prefixes (counter row prefix "*"): PV-SG-2611-001, PV-SV-2611-002, PV-INSTL-2611-003 …
  *    It only goes up, so a number is never reused. The counter row is written before it is
  *    read in the same transaction, so two simultaneous saves wait for each other; a unique
  *    index on ticket_no is the last safeguard.
@@ -49,7 +49,7 @@ class ActionHubWhatsapp
 
     public const REQUEST_RECEIVED = 'request_received';
 
-    /** One-line message the admin types, for Task / Contact Lead / Other (no ticket). */
+    /** One-line message the admin types, for Task / Other (no ticket). */
     public const GENERAL = 'general';
 
     /** Server setting that holds each message's approved Meta template name (config action_hub.whatsapp.templates.*.meta). */
@@ -82,7 +82,7 @@ class ActionHubWhatsapp
     ];
 
     /**
-     * Ticket prefix and service name of a Snag / Service / Scheduled Measurements / Scheduled
+     * Ticket prefix and service name of a Snag / Service / Scheduled
      * Installation action; null for every other action. Recognises the stored value, its label
      * and common variants in any case/spacing ("Scheduled Installation", "Measurement", " snag ").
      *
@@ -95,7 +95,7 @@ class ActionHubWhatsapp
         return $tickets[$actionType] ?? $tickets[self::serviceAction($actionType)] ?? null;
     }
 
-    /** Stored value of one of the four service actions for $type (value, label or variant), or null. */
+    /** Stored value of one of the service actions for $type (value, label or variant), or null. */
     public static function serviceAction(?string $type): ?string
     {
         $key = mb_strtolower(trim((string) preg_replace('/\s+/u', ' ', (string) $type)));
@@ -107,8 +107,6 @@ class ActionHubWhatsapp
         }
 
         return [
-            'measurement' => 'Measurements Scheduled', 'measurements' => 'Measurements Scheduled',
-            'scheduled measurement' => 'Measurements Scheduled', 'measurement scheduled' => 'Measurements Scheduled',
             'scheduled installations' => 'Installation', 'installations' => 'Installation', 'installation scheduled' => 'Installation',
             'snags' => 'Snag', 'services' => 'Service',
         ][$key] ?? null;
@@ -166,7 +164,7 @@ class ActionHubWhatsapp
                 return $fresh->ticket_no; // already has one (e.g. a parallel click): unchanged
             }
             if (! self::spec($fresh->action_type)) {
-                throw new ActionHubRejected('Only Snag, Service, Scheduled Measurements and Scheduled Installation actions get a service ticket.');
+                throw new ActionHubRejected('Only Snag, Service and Scheduled Installation actions get a service ticket.');
             }
             self::assignTicket($fresh, now());
             ActionHub::log($fresh, 'ticket_assigned', $user, [
@@ -222,9 +220,9 @@ class ActionHubWhatsapp
     {
         $spec = self::spec($a->action_type);
         if (! $spec) {
-            // Task / Contact Lead / Other: General Message only, never with a ticket.
+            // Task / Other: General Message only, never with a ticket.
             return $ticketNo !== null && $ticketNo !== ''
-                ? 'Only Snag, Service, Scheduled Measurements and Scheduled Installation actions have a service ticket; this action can send a General Message without one. Nothing was sent.'
+                ? 'Only Snag, Service and Scheduled Installation actions have a service ticket; this action can send a General Message without one. Nothing was sent.'
                 : null;
         }
         if (! $a->ticket_no) {
@@ -261,10 +259,10 @@ class ActionHubWhatsapp
         $spec = self::spec($a->action_type);
         if ($key === self::GENERAL) {
             // Any status. Its occasion is the exact text (set by deliver), so the same message is never sent twice.
-            return $spec ? $no('For Task, Contact Lead and Other actions. Service actions use the ticket messages.') : $yes(self::GENERAL);
+            return $spec ? $no('For Task and Other actions. Service actions use the ticket messages.') : $yes(self::GENERAL);
         }
         if (isset(self::templates()[$key]) && ! $spec) {
-            return $no('Only for Snag, Service, Scheduled Measurements and Scheduled Installation actions (they have a service ticket).');
+            return $no('Only for Snag, Service and Scheduled Installation actions (they have a service ticket).');
         }
         if (isset(self::templates()[$key]) && ! $a->ticket_no) {
             return $no('This action has no ticket yet. Create its ticket first (Create ticket, or Edit → Submit).');
@@ -327,7 +325,7 @@ class ActionHubWhatsapp
         ];
     }
 
-    /** "Snag" / "Measurement" … for ticket actions; the action's own label otherwise (e.g. "Contact Lead", "Other: Site visit"). */
+    /** "Snag" / "Measurement" … for ticket actions; the action's own label otherwise (e.g. "Task", "Other: Site visit"). */
     public static function serviceType(Action $a): string
     {
         return self::spec($a->action_type)['service']

@@ -274,7 +274,7 @@ class ActionHub
             'scheduled_at' => $scheduled, 'status' => $status, 'status_changed_at' => $now, 'version' => 1,
             'created_by' => $user->id, 'updated_by' => $user->id,
         ]);
-        // Snag / Service / Scheduled Measurements / Scheduled Installation: ticket number now, in this
+        // Snag / Service / Scheduled Installation: ticket number now, in this
         // transaction. Saving never sends WhatsApp (ActionHubController::sendWhatsapp does, on request).
         ActionHubWhatsapp::assignTicket($a, $now);
         $base = ['old_status' => null, 'new_status' => $status, 'new_scheduled_at' => $scheduled, 'new_assignee' => $a->assigned_to];
@@ -498,7 +498,7 @@ class ActionHub
             'action_type' => $a->action_type,
             'action_label' => self::actionLabel($a->action_type),
             'ticket_no' => $a->ticket_no,
-            // Snag / Service / Scheduled Measurements / Scheduled Installation (any status, with or without a
+            // Snag / Service / Scheduled Installation (any status, with or without a
             // ticket): the row offers Send WhatsApp. Decided here so the page never compares action names itself.
             'service_action' => ActionHubWhatsapp::spec($a->action_type) !== null,
             'whatsapp' => ActionHubWhatsapp::present($a->message),

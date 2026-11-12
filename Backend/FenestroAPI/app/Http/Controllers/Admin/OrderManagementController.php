@@ -69,12 +69,17 @@ class OrderManagementController extends Controller
                     'updated_by' => $request->user()->id,
                 ]);
                 $this->syncReceipts($order, $data['receipts'] ?? []);
+                // Written Off? = Yes on a new project: the confirmed write-off, in the same transaction.
+                if ($this->wantsWriteOff($data, null)) {
+                    $this->applyWriteOff($order->load('receipts'), (float) $data['writeOffExpected'], $request->user()->id, 'writtenOff');
+                }
 
                 return $order;
             });
         });
+        $order = $order->fresh('receipts');
 
-        return response()->json(['data' => $order->load('receipts')->toDashboard()], 201);
+        return response()->json(['data' => $order->toDashboard()] + $this->writeOffNote($order, $this->wantsWriteOff($data, null)), 201);
     }
 
     public function updateOrder(Request $request, string $code): JsonResponse
@@ -84,14 +89,19 @@ class OrderManagementController extends Controller
 
         // The receipt checks run on the locked row, so a refund recorded at the same moment
         // (Project Abort locks the same row) can never be missed by this save.
-        [$order, $before] = DB::transaction(function () use ($code, $data, $request) {
+        [$order, $before, $wroteOff] = DB::transaction(function () use ($code, $data, $request) {
             $order = Order::where('code', $code)->lockForUpdate()->firstOrFail();
             $this->checkReceipts($data['receipts'] ?? [], $order);
             $before = OrderManagement::normaliseStatuses($order->statuses ?? []);
+            $writeOff = $this->wantsWriteOff($data, $order);
             $order->update($this->orderAttributes($data, $order) + ['updated_by' => $request->user()->id]);
             $this->syncReceipts($order, $data['receipts'] ?? []);
+            // Written Off? changed No → Yes: the confirmed write-off of the balance after this save, in the same transaction.
+            if ($writeOff) {
+                $this->applyWriteOff($order->load('receipts'), (float) $data['writeOffExpected'], $request->user()->id, 'writtenOff');
+            }
 
-            return [$order, $before];
+            return [$order, $before, $writeOff];
         });
 
         $order = $order->fresh('receipts');
@@ -106,7 +116,7 @@ class OrderManagementController extends Controller
             }
         }
 
-        return response()->json(['data' => $order->toDashboard(), 'whatsapp_drafts' => $drafts]);
+        return response()->json(['data' => $order->toDashboard(), 'whatsapp_drafts' => $drafts] + $this->writeOffNote($order, $wroteOff));
     }
 
     // ── Expected installation date (PROD STRTD message) ─────────────────
@@ -202,6 +212,117 @@ class OrderManagementController extends Controller
             'summary'  => $this->abortFigures($order),
             'replayed' => $result['replayed'],
         ]);
+    }
+
+    // ── Written Off (Receivables → Write Off) ───────────────────────────
+
+    /**
+     * Write off a project's remaining balance: management will not collect it.
+     *
+     * Only the financial status changes (written_off = Yes, with the amount, time
+     * and admin kept for audit). Payments, refunds, the invoice and the project's
+     * completion status are untouched, and no receipt is created — the written-off
+     * amount is never money received. An incomplete project stays in Receivables
+     * at ₹0 collectible; once it is completed it moves to the Archive as WRITTEN OFF.
+     *
+     * The admin confirms the outstanding amount shown in the dialog; if it changed in
+     * the meantime (a payment was recorded) nothing is saved. The row is locked, so a
+     * repeated or simultaneous confirmation can never write off twice.
+     */
+    public function writeOff(Request $request, string $code): JsonResponse
+    {
+        $data = $request->validate([
+            'expectedOutstanding' => 'required|numeric|min:0|max:99999999999',
+            'confirm'             => 'accepted',
+        ], [
+            'confirm.accepted' => 'Please confirm that the remaining amount will not be collected.',
+        ]);
+
+        $order = DB::transaction(function () use ($code, $data, $request) {
+            $order = Order::where('code', $code)->lockForUpdate()->firstOrFail();
+            $this->applyWriteOff($order->load('receipts'), (float) $data['expectedOutstanding'], $request->user()->id, 'confirm');
+
+            return $order->fresh('receipts');
+        });
+
+        return response()->json([
+            'data'    => $order->receivableSummary(),
+            'order'   => $order->toDashboard(),
+            'message' => $this->writeOffMessage($order),
+        ]);
+    }
+
+    /**
+     * The one write-off routine (Receivables → Write Off and the order form's Written Off? = Yes).
+     * Called inside a transaction on a locked row with its receipts loaded. Records the
+     * outstanding balance as written off with the time and admin; never a receipt.
+     * Refuses (and the caller's transaction rolls back): already written off, aborted,
+     * nothing outstanding, or a balance different from the one the admin confirmed.
+     */
+    private function applyWriteOff(Order $order, float $expected, int $userId, string $field): void
+    {
+        if ($order->isWrittenOff()) {
+            abort(response()->json(['message' => 'This project was already written off'.($order->written_off_at ? ' on '.$order->written_off_at->timezone('Asia/Kolkata')->format('d M Y, h:i A') : '').'. Nothing was changed.', 'data' => $order->receivableSummary()], 409));
+        }
+        if ($order->isAborted()) {
+            throw ValidationException::withMessages([$field => 'This project is aborted. Its balance is closed by Project Abort, not by a write-off.']);
+        }
+        $outstanding = $order->outstanding();
+        if ($outstanding <= 0) {
+            throw ValidationException::withMessages([$field => 'This project has no outstanding amount to write off.']);
+        }
+        if (abs($outstanding - round($expected, 2)) > 0.005) {
+            abort(response()->json(['message' => 'The outstanding amount is now '.OrderManagement::rupees($outstanding).', not the '.OrderManagement::rupees($expected).' you confirmed. Please review it and confirm again. Nothing was changed.', 'data' => $order->receivableSummary()], 409));
+        }
+
+        $order->fill([
+            'written_off'        => 'Yes',
+            'written_off_amount' => $outstanding,
+            'written_off_at'     => now(),
+            'written_off_by'     => $userId,
+            'updated_by'         => $userId,
+        ])->save();
+
+        \Illuminate\Support\Facades\Log::info('Order Management: balance written off', ['code' => $order->code, 'amount' => $outstanding, 'by' => $userId]);
+    }
+
+    private function writeOffMessage(Order $order): string
+    {
+        return $order->isArchived()
+            ? $order->code.': '.OrderManagement::rupees($order->writtenOffAmount()).' written off. The project is completed, so it moved to the Archive (Written Off).'
+            : $order->code.': '.OrderManagement::rupees($order->writtenOffAmount()).' written off. It stays in Receivables at ₹0 collectible until the project is completed.';
+    }
+
+    /** Extra response field after an order save that wrote off the balance. */
+    private function writeOffNote(Order $order, bool $wroteOff): array
+    {
+        return $wroteOff ? ['write_off' => ['message' => $this->writeOffMessage($order), 'amount' => $order->writtenOffAmount()]] : [];
+    }
+
+    /** Written Off? = Yes on a project not yet written off (requires the confirmation fields; see keptWriteOffFlag). */
+    private function wantsWriteOff(array $data, ?Order $existing): bool
+    {
+        return ($data['writtenOff'] ?? null) === 'Yes' && ($existing?->written_off ?? 'No') !== 'Yes';
+    }
+
+    /**
+     * The flag the order save itself stores (the write-off is applied separately by applyWriteOff):
+     *  - Yes → No is refused: a write-off is never silently reversed;
+     *  - No → Yes needs the admin's confirmation of the amount being waived
+     *    (writeOffConfirm + writeOffExpected); the stored flag stays No here and
+     *    applyWriteOff sets it, in the same transaction, after the save.
+     */
+    private function keptWriteOffFlag(array $data, ?Order $existing): string
+    {
+        $stored = $existing?->written_off ?? 'No';
+        if ($stored === 'Yes' && ($data['writtenOff'] ?? 'Yes') !== 'Yes') {
+            throw ValidationException::withMessages(['writtenOff' => 'This project is written off. A write-off cannot be undone from the order form.']);
+        }
+        if ($this->wantsWriteOff($data, $existing) && (empty($data['writeOffConfirm']) || ! array_key_exists('writeOffExpected', $data))) {
+            throw ValidationException::withMessages(['writtenOff' => 'Confirm the write-off (the amount being waived) before saving Written Off? = Yes.']);
+        }
+
+        return $stored;
     }
 
     // ── Delete Project (only projects with no history) ─────────────────
@@ -324,7 +445,10 @@ class OrderManagementController extends Controller
             'sft'               => 'required|numeric|min:0|max:999999999',
             'rate'              => 'required|numeric|min:0|max:999999999',
             'tax'               => 'nullable|numeric|min:0|max:100',
-            'writtenOff'        => 'required|in:No,Yes',
+            // No → Yes performs the write-off (applyWriteOff) and needs the confirmation fields; Yes → No is refused.
+            'writtenOff'        => 'sometimes|in:No,Yes',
+            'writeOffConfirm'   => 'sometimes|boolean',
+            'writeOffExpected'  => 'sometimes|numeric|min:0|max:99999999999',
             'remarks'           => ['nullable', 'string', 'max:2000', self::NO_HTML],
             'receipts'          => 'nullable|array|max:500',
             'receipts.*.date'   => 'nullable|date_format:Y-m-d',
@@ -404,7 +528,7 @@ class OrderManagementController extends Controller
             'sft'              => $data['sft'],
             'rate'             => $data['rate'],
             'tax'              => $data['tax'] ?? 0,
-            'written_off'      => $data['writtenOff'],
+            'written_off'      => $this->keptWriteOffFlag($data, $existing),
             'remarks'          => $data['remarks'] ?? null,
             'statuses'         => $statuses,
             'completed_at'     => $completedAt,

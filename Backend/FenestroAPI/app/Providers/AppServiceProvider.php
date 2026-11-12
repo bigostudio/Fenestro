@@ -51,5 +51,14 @@ class AppServiceProvider extends ServiceProvider
             Limit::perMinute(30)->by('verify-otp-ip:'.$request->ip())->response($otpTooMany),
         ]);
         RateLimiter::for('partner-register', fn (Request $request) => Limit::perMinute(10)->by('register-ip:'.$request->ip())->response($otpTooMany));
+
+        // Operations Dashboard TV. Signing in with the display key (key guessing): 10 a minute and 50 an hour per IP.
+        // Signed-in TVs (data every minute + a session check every 15 s ≈ 5 a minute each; several TVs may share an IP).
+        $tvTooMany = fn () => response()->json(['message' => 'Too many requests. Please wait a minute.'], 429);
+        RateLimiter::for('ops-display-signin', fn (Request $request) => [
+            Limit::perMinute(10)->by('ops-display-signin:'.$request->ip())->response($tvTooMany),
+            Limit::perHour(50)->by('ops-display-signin-hour:'.$request->ip())->response($tvTooMany),
+        ]);
+        RateLimiter::for('ops-display', fn (Request $request) => Limit::perMinute(120)->by('ops-display:'.$request->ip())->response($tvTooMany));
     }
 }

@@ -117,16 +117,15 @@ class ActionHubWhatsappTest extends TestCase
         Http::assertNothingSent();
     }
 
-    // ── 2/3. Send WhatsApp: the four eligible actions ──────────────────
+    // ── 2/3. Send WhatsApp: the three eligible actions ──────────────────
 
     public function test_send_whatsapp_sends_the_right_message_for_each_eligible_action_to_the_saved_number(): void
     {
         $this->accept();
         $cases = [
             ['Snag', 'PV-SG-2611-001', 'Snag'],
-            ['Service', 'PV-SV-2611-002', 'Service'], // one serial shared by all four prefixes
-            ['Measurements Scheduled', 'PV-MSRMT-2611-003', 'Measurement'],
-            ['Scheduled Installation', 'PV-INSTL-2611-004', 'Installation'], // label accepted, stored as "Installation"
+            ['Service', 'PV-SV-2611-002', 'Service'], // one serial shared by all the prefixes
+            ['Scheduled Installation', 'PV-INSTL-2611-003', 'Installation'], // label accepted, stored as "Installation"
         ];
         foreach ($cases as $k => [$type, $ticket, $service]) {
             $a = $this->create(['action_type' => $type])->json('data');
@@ -141,8 +140,8 @@ class ActionHubWhatsappTest extends TestCase
             Http::assertSent(fn (HttpRequest $r) => $r->url() === self::API && $r['to'] === '919876543210' && $r['type'] === 'text'
                 && $r['text']['body'] === $this->body($service, $ticket) && $r->hasHeader('Authorization', 'Bearer test-token'));
         }
-        Http::assertSentCount(4);
-        $this->assertSame(4, ActionEvent::where('event', 'whatsapp_accepted')->count());
+        Http::assertSentCount(3);
+        $this->assertSame(3, ActionEvent::where('event', 'whatsapp_accepted')->count());
         $log = json_encode(ActionEvent::all()->toArray()).json_encode(Message::all()->toArray());
         foreach (['9876543210', 'We have received', 'test-token'] as $secret) {
             $this->assertStringNotContainsString($secret, $log);
@@ -170,17 +169,17 @@ class ActionHubWhatsappTest extends TestCase
         Http::assertNotSent(fn (HttpRequest $r) => str_contains(json_encode($r->data()), '9123456789'));
     }
 
-    // ── 4. Not for Task / Contact Lead / Other ─────────────────────────
+    // ── 4. Not for Task / Other ─────────────────────────
 
     public function test_other_actions_get_no_ticket_and_cannot_send(): void
     {
         $this->accept();
-        foreach ([['action_type' => 'Task'], ['action_type' => 'Contact Lead'], ['action_type' => 'Other', 'action_other' => 'Site visit']] as $over) {
+        foreach ([['action_type' => 'Task'], ['action_type' => 'Other', 'action_other' => 'Site visit']] as $over) {
             $a = $this->create($over)->json('data');
             $this->assertNull($a['ticket_no']);
             $this->assertNull($a['whatsapp']);
             $res = $this->send($a, 'PV-SG-2611-001')->assertStatus(422);
-            $this->assertStringContainsString('Only Snag, Service, Scheduled Measurements and Scheduled Installation', $res->json('message'));
+            $this->assertStringContainsString('Only Snag, Service and Scheduled Installation', $res->json('message'));
         }
         Http::assertNothingSent();
         $this->assertSame(0, Message::count());
@@ -212,24 +211,23 @@ class ActionHubWhatsappTest extends TestCase
 
     // ── Ticket numbers ─────────────────────────────────────────────────
 
-    public function test_all_four_prefixes_share_one_monthly_serial_and_numbers_are_never_reused(): void
+    public function test_all_prefixes_share_one_monthly_serial_and_numbers_are_never_reused(): void
     {
         $t = fn (array $over = []) => $this->create($over)->json('data.ticket_no');
         $this->assertSame('PV-SG-2611-001', $t());
         $this->assertSame('PV-SV-2611-002', $t(['action_type' => 'Service']));
-        $this->assertSame('PV-MSRMT-2611-003', $t(['action_type' => 'Measurements Scheduled']));
-        $this->assertSame('PV-INSTL-2611-004', $t(['action_type' => 'Installation']));
+        $this->assertSame('PV-INSTL-2611-003', $t(['action_type' => 'Installation']));
         $this->assertNull($t(['action_type' => 'Task'])); // no ticket, no number used
-        $this->assertSame('PV-SG-2611-005', $t());
+        $this->assertSame('PV-SG-2611-004', $t());
 
-        $last = Action::where('ticket_no', 'PV-SG-2611-005')->first();
+        $last = Action::where('ticket_no', 'PV-SG-2611-004')->first();
         Message::where('action_id', $last->id)->delete();
         ActionEvent::where('action_id', $last->id)->delete();
         $last->delete();
-        $this->assertSame('PV-SG-2611-006', $t()); // a removed action's number is not handed out again
+        $this->assertSame('PV-SG-2611-005', $t()); // a removed action's number is not handed out again
 
         $this->at('2026-11-30 23:59');
-        $this->assertSame('PV-SV-2611-007', $t(['action_type' => 'Service', 'scheduled_at' => '2026-12-10T11:00']));
+        $this->assertSame('PV-SV-2611-006', $t(['action_type' => 'Service', 'scheduled_at' => '2026-12-10T11:00']));
         $this->at('2026-12-01 00:00'); // already December in India: the serial starts again at 001
         $this->assertSame('PV-INSTL-2612-001', $t(['action_type' => 'Installation', 'scheduled_at' => '2026-12-10T11:00']));
         $this->assertSame('PV-SG-2612-002', $t(['scheduled_at' => '2026-12-10T11:00']));
@@ -253,14 +251,14 @@ class ActionHubWhatsappTest extends TestCase
 
     public function test_the_shared_serial_holds_under_parallel_saves_of_different_types(): void
     {
-        // Ticket numbers taken in interleaved transactions for all four prefixes: one serial, no gaps, no repeats.
+        // Ticket numbers taken in interleaved transactions for all the prefixes: one serial, no gaps, no repeats.
         $numbers = [];
         foreach (range(1, 40) as $i) {
-            $numbers[] = DB::transaction(fn () => ActionHubWhatsapp::nextTicket(['PV-SG', 'PV-SV', 'PV-MSRMT', 'PV-INSTL'][$i % 4], now()));
+            $numbers[] = DB::transaction(fn () => ActionHubWhatsapp::nextTicket(['PV-SG', 'PV-SV', 'PV-INSTL'][$i % 3], now()));
         }
         $serials = array_map(fn ($n) => (int) substr($n, -3), $numbers);
         $this->assertSame(range(1, 40), $serials);
-        $this->assertSame('PV-SG-2611-040', end($numbers));
+        $this->assertSame('PV-SV-2611-040', end($numbers));
     }
 
     public function test_ticket_numbers_stay_unique_when_generated_back_to_back(): void
@@ -592,12 +590,12 @@ class ActionHubWhatsappTest extends TestCase
         $expected[] = "Dear RAVI KUMAR,\n\nDue to unforeseen internal constraints, your Service service has been delayed.\n\nThe revised date and time will be communicated shortly. We regret the inconvenience.".$this->closing('PV-SV-2611-002');
 
         // H / I. Cancelled: only after Abort; one cancellation message per cancellation.
-        $c = $this->create(['action_type' => 'Measurements Scheduled', 'customer' => 'Meera Nair', 'scheduled_at' => '2026-11-29T10:00'])->json('data');
+        $c = $this->create(['action_type' => 'Snag', 'customer' => 'Meera Nair', 'scheduled_at' => '2026-11-29T10:00'])->json('data');
         $this->sendTemplate($c, 'cancelled_customer')->assertStatus(422);
         $c = $this->submit($c, ['status' => 'Abort', 'reason' => 'Customer cancelled'])->assertOk()->json('data');
         $this->sendTemplate($c, 'request_received')->assertStatus(422); // not for a cancelled action
         $this->sendTemplate($c, 'cancelled_customer')->assertOk()->assertJsonPath('whatsapp.sent', true);
-        $expected[] = "Dear MEERA NAIR,\n\nAs requested, your Measurement service has been permanently cancelled.\n\nShould you require our assistance in the future, please call or WhatsApp us at 6360474741.".$this->closing('PV-MSRMT-2611-003');
+        $expected[] = "Dear MEERA NAIR,\n\nAs requested, your Snag service has been permanently cancelled.\n\nShould you require our assistance in the future, please call or WhatsApp us at 6360474741.".$this->closing('PV-SG-2611-003');
         $this->assertStringStartsWith('Already sent', $this->sendTemplate($c, 'cancelled_internal')->assertOk()->json('message'));
 
         $d = $this->create(['action_type' => 'Installation', 'customer' => 'Arjun Shetty', 'scheduled_at' => '2026-11-30T10:00'])->json('data');
@@ -707,7 +705,7 @@ class ActionHubWhatsappTest extends TestCase
 
     // ── Every action, older actions, approved templates (fix of 2026-11-01) ──
 
-    /** Send the General Message of a Task / Contact Lead / Other action. */
+    /** Send the General Message of a Task / Other action. */
     private function sendGeneral(array $a, string $text, array $extra = [])
     {
         $p = $this->preview($a)->assertOk()->json('data');
@@ -715,10 +713,10 @@ class ActionHubWhatsappTest extends TestCase
         return $this->api('POST', '/action-hub/actions/'.$a['id'].'/whatsapp', ['template' => 'general', 'message' => $text, 'version' => $p['version'], 'scheduled_at' => $p['scheduled_local']] + $extra);
     }
 
-    public function test_task_contact_lead_and_other_send_a_general_message_in_every_status_without_a_ticket(): void
+    public function test_task_and_other_send_a_general_message_in_every_status_without_a_ticket(): void
     {
         $this->accept();
-        $types = [['action_type' => 'Task'], ['action_type' => 'Contact Lead'], ['action_type' => 'Other', 'action_other' => 'Site visit']];
+        $types = [['action_type' => 'Task'], ['action_type' => 'Other', 'action_other' => 'Site visit']];
         foreach ($types as $i => $over) {
             $a = $this->create($over + ['customer' => 'Kiran Rao '.$i, 'phone' => '98765 4321'.$i])->json('data');
             $this->assertNull($a['ticket_no']);
@@ -761,7 +759,7 @@ class ActionHubWhatsappTest extends TestCase
         $snag = $this->create()->json('data');
         $this->sendGeneral($snag, 'Hello', ['ticket_no' => $snag['ticket_no']])->assertStatus(422)->assertJsonPath('error', 'whatsapp_not_available');
         Http::assertSentCount(2);
-        $this->assertSame(1, DB::table('action_hub_ticket_counters')->where('prefix', '*')->value('last_serial')); // no ticket used by Task / Contact Lead / Other
+        $this->assertSame(1, DB::table('action_hub_ticket_counters')->where('prefix', '*')->value('last_serial')); // no ticket used by Task / Other
     }
 
     public function test_an_older_service_action_without_a_ticket_can_create_it_from_the_dialog(): void
@@ -860,32 +858,33 @@ class ActionHubWhatsappTest extends TestCase
     public function test_every_service_action_row_is_marked_for_send_whatsapp_whatever_its_status_ticket_or_stored_name(): void
     {
         $rows = [];
-        foreach (['Snag', 'Service', 'Measurements Scheduled', 'Installation'] as $type) {
+        foreach (['Snag', 'Service', 'Installation'] as $type) {
             foreach (['On Track', 'Get Ready', 'Delayed', 'Completed', 'Abort'] as $status) {
                 $a = $this->create(['action_type' => $type])->json('data');
                 $rows[] = $status === 'On Track' ? $a : $this->submit($a, ['status' => $status])->assertOk()->json('data');
             }
         }
-        foreach ([['action_type' => 'Task'], ['action_type' => 'Contact Lead'], ['action_type' => 'Other', 'action_other' => 'Visit']] as $over) {
+        foreach ([['action_type' => 'Task'], ['action_type' => 'Other', 'action_other' => 'Visit']] as $over) {
             $this->create($over);
         }
         $list = collect($this->api('GET', '/action-hub/actions')->json('data'));
-        $this->assertCount(23, $list);
-        $this->assertSame(20, $list->where('service_action', true)->count());
-        $this->assertSame(['Contact Lead', 'Other', 'Task'], $list->where('service_action', false)->pluck('action_type')->sort()->values()->all());
+        $this->assertCount(17, $list);
+        $this->assertSame(15, $list->where('service_action', true)->count());
+        $this->assertSame(['Other', 'Task'], $list->where('service_action', false)->pluck('action_type')->sort()->values()->all());
 
         // Without a ticket (older record), overdue, or saved under a label / variant name: still a service action.
         Action::whereKey($rows[0]['id'])->update(['ticket_no' => null]);
         Action::whereKey($rows[1]['id'])->update(['action_type' => 'Scheduled Installation']);
-        Action::whereKey($rows[2]['id'])->update(['action_type' => ' measurement ']);
+        Action::whereKey($rows[2]['id'])->update(['action_type' => ' snags ']);
         $this->at('2026-11-12 10:00'); // every appointment has passed: overdue
         $list = collect($this->api('GET', '/action-hub/actions')->json('data'))->keyBy('id');
         foreach ([0, 1, 2] as $i) {
             $this->assertTrue($list[$rows[$i]['id']]['service_action'], "row $i");
         }
-        $this->assertSame(['Installation', 'Measurement'], [$this->preview($rows[1])->json('data.service_type'), $this->preview($rows[2])->json('data.service_type')]);
+        $this->assertSame(['Installation', 'Snag'], [$this->preview($rows[1])->json('data.service_type'), $this->preview($rows[2])->json('data.service_type')]);
         $this->assertCount(9, $this->preview($rows[1])->json('data.templates'));
-        foreach (['Scheduled Measurements' => 'Measurements Scheduled', 'SCHEDULED INSTALLATION' => 'Installation', ' snag ' => 'Snag', 'Measurement' => 'Measurements Scheduled', 'Task' => null, 'Contact Lead' => null, 'Other' => null] as $given => $value) {
+        // The removed types (2026-11-10) are not service actions any more.
+        foreach (['SCHEDULED INSTALLATION' => 'Installation', ' snag ' => 'Snag', 'Task' => null, 'Other' => null, 'Scheduled Measurements' => null, 'Measurements Scheduled' => null, 'Measurement' => null, 'Contact Lead' => null] as $given => $value) {
             $this->assertSame($value, ActionHubWhatsapp::serviceAction($given), $given);
         }
     }

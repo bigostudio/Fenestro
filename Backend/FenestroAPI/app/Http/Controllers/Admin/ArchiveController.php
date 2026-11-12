@@ -12,7 +12,8 @@ use Illuminate\Http\JsonResponse;
  * Archive page (/admin/archive). Admin-only (routes/api.php). Read-only.
  *
  * Lists every archived project — PROJ STATUS COMM = PROJECT ABORT, or
- * PROJECT COMPLETED and fully paid (outstanding ₹0; Order::isArchived) — with
+ * PROJECT COMPLETED and fully paid or written off (outstanding ₹0;
+ * Order::isArchived; category in summary.archive_category) — with
  * its full record: order details in the dashboard shape (so Restore can save
  * it back through the normal order endpoint), payment figures calculated by
  * the server (same maths as Customer & Orders / Receivables) and the
@@ -24,7 +25,7 @@ class ArchiveController extends Controller
 {
     public function index(): JsonResponse
     {
-        $orders = Order::with('receipts')->get()
+        $orders = Order::with(['receipts', 'writtenOffBy'])->get()
             ->filter(fn (Order $o) => $o->isArchived())
             ->sortByDesc(fn (Order $o) => $o->completed_at?->getTimestamp() ?? 0)
             ->values();
