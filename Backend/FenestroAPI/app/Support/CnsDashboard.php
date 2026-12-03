@@ -56,16 +56,24 @@ class CnsDashboard
 
     // ── A. Production Readiness & Control ───────────────────────────────────────
 
-    private static function readiness(Collection $orders): array
+    /** Status values the CNS board shows as done (green): the fixed ones plus every column's configured 'done' list. */
+    public static function doneValues(): array
     {
-        $statuses = OrderManagement::statuses();
-        $commKey = config('cns.comm_colour.status', 'comm');
         $done = array_fill_keys(self::FIXED_DONE, true);
-        foreach ($statuses as $s) {
+        foreach (OrderManagement::statuses() as $s) {
             foreach ($s['done'] ?? [] as $v) {
                 $done[$v] = true;
             }
         }
+
+        return $done;
+    }
+
+    private static function readiness(Collection $orders): array
+    {
+        $statuses = OrderManagement::statuses();
+        $commKey = config('cns.comm_colour.status', 'comm');
+        $done = self::doneValues();
         $names = User::whereIn('id', $orders->pluck('updated_by')->filter()->unique())->pluck('name', 'id');
 
         $red = $orange = [];
@@ -111,7 +119,7 @@ class CnsDashboard
     }
 
     /** A value as the CNS board shows it (legacy NO / YET TO START → "YET TO SHARE"). */
-    private static function shown(array $status, ?string $value): ?string
+    public static function shown(array $status, ?string $value): ?string
     {
         return $status['legacy_labels'][$value] ?? $value;
     }

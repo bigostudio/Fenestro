@@ -52,15 +52,9 @@ php artisan test
 
 The suite runs on an in-memory SQLite database (`phpunit.xml`), so it never touches your `.env` database. WhatsApp calls are faked, so nothing is sent.
 
-## Demo data (local only)
+## Demo safeguards
 
-```bash
-php artisan demo:data            # tagged demo leads, partners, Action Hub items, PV-DEMO-* orders and inventory
-php artisan demo:data --remove   # removes exactly that demo data
-php artisan orders:demo [--remove]
-```
-
-Every demo record is tagged (`[DEMO]`, `is_demo`, `PV-DEMO-…`, fictional phone numbers), and demo records never get a real WhatsApp recipient. Both commands refuse to run when `APP_ENV=production`. `OrderManagementInventorySeeder` (opt-in: `php artisan db:seed --class=OrderManagementInventorySeeder`) loads the uPVC profile catalogue with zero stock.
+The demo-data commands were removed for production. The runtime safeguards remain: a record tagged as demo (`is_demo` lead, order or profile code starting with `PV-DEMO-` (`cns.demo_prefix`), customer starting with `[DEMO]`) never gets a real WhatsApp recipient: its drafts open WhatsApp without a recipient and the server never sends them. `OrderManagementInventorySeeder` (opt-in: `php artisan db:seed --class=OrderManagementInventorySeeder`) loads the uPVC profile catalogue with zero stock.
 
 ## Partner login and the common partner access code
 

@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\ActionHub\Action;
+use App\Models\ActionHub\Assignee;
 use App\Models\ActionHub\ActionEvent;
 use App\Models\ActionHub\Message;
 use App\Models\User;
@@ -42,6 +43,9 @@ class ActionHubWhatsappTest extends TestCase
             'services.whatsapp.api_version' => 'v21.0', 'services.whatsapp.api_base' => 'https://graph.test',
         ]);
         $this->admin = User::create(['name' => 'COO', 'email' => 'coo@example.test', 'phone' => '9000000001', 'password' => 'Correct-Horse-9!', 'role' => 'admin', 'is_active' => 1]);
+        // Team contacts numbers (fictional) for the people these tests assign: Snag / Service scheduled messages include them.
+        Assignee::where('name', 'Arif')->update(['phone' => '9000070001']);
+        Assignee::where('name', 'Aamir')->update(['phone' => '9000070002']);
         $this->at('2026-11-02 10:00');
     }
 
@@ -93,7 +97,7 @@ class ActionHubWhatsappTest extends TestCase
 
     private function body(string $service, string $ticket, string $name = 'ANANYA KRISHNAN'): string
     {
-        return "Dear {$name},\n\nWe have received your {$service} service request. Our team will keep you updated on the next steps.\n\nTicket #: {$ticket}\n\nRegards,\nPrestige Ventures - Admin";
+        return $this->msg('request_received', ['customer_name' => $name, 'service_type' => $service, 'ticket_no' => $ticket]);
     }
 
     // ── 1. Submit saves only ───────────────────────────────────────────
@@ -457,8 +461,8 @@ class ActionHubWhatsappTest extends TestCase
 
         $this->create(['action_type' => 'Task']);
         $rows = collect($this->api('GET', '/reports/action-hub')->json('sections.0.rows'));
-        $this->assertSame('Request Received: Sent (delivered)', $rows->firstWhere('ticket', 'PV-SG-2611-001')['whatsapp']);
-        $this->assertSame('Request Received: Not sent', $rows->firstWhere('ticket', $pending['ticket_no'])['whatsapp']);
+        $this->assertSame('Service Request Received: Sent (delivered)', $rows->firstWhere('ticket', 'PV-SG-2611-001')['whatsapp']);
+        $this->assertSame('Service Request Received: Not sent', $rows->firstWhere('ticket', $pending['ticket_no'])['whatsapp']);
         $this->assertSame(['', ''], [$rows->firstWhere('action', 'Task')['ticket'], $rows->firstWhere('action', 'Task')['whatsapp']]);
         $this->assertSame([$a['id']], array_column($this->api('GET', '/action-hub/actions', ['q' => 'pv-sg-2611'])->json('data'), 'id'));
     }
@@ -485,6 +489,17 @@ class ActionHubWhatsappTest extends TestCase
         return collect(Http::recorded())->map(fn ($pair) => $pair[0]['text']['body'] ?? null)->all();
     }
 
+    /** An approved Action Hub message (config/whatsapp_messages.php) filled with the given values. */
+    private function msg(string $key, array $values): string
+    {
+        $vars = [];
+        foreach ($values as $k => $v) {
+            $vars['{'.$k.'}'] = $v;
+        }
+
+        return strtr(config("whatsapp_messages.action_hub.$key.text"), $vars);
+    }
+
     private function closing(string $ticket): string
     {
         return "\n\nTicket #: {$ticket}\n\nRegards,\nPrestige Ventures - Admin";
@@ -504,7 +519,7 @@ class ActionHubWhatsappTest extends TestCase
             'rescheduled_customer' => false, 'postponed_customer' => false, 'cancelled_customer' => false, 'cancelled_internal' => false],
             $t->map(fn ($x) => $x['available'])->all());
         $this->assertSame($this->body('Snag', 'PV-SG-2611-001'), $t['request_received']['text']);
-        $this->assertSame("Dear ANANYA KRISHNAN,\n\nYour Snag service has been scheduled for 10 Nov 2026 at 11:00 AM.\n\nWe look forward to assisting you.".$this->closing('PV-SG-2611-001'), $t['scheduled']['text']);
+        $this->assertSame($this->msg('scheduled_with_assignee', ['customer_name' => 'ANANYA KRISHNAN', 'service_type' => 'Snag', 'service_name' => 'snag', 'date' => '10 Nov 2026', 'time' => '11:00 AM', 'ticket_no' => 'PV-SG-2611-001', 'assigned_person' => 'Arif', 'assigned_phone' => '+91 90000 70001']), $t['scheduled']['text']);
         $this->assertStringContainsString('Get Ready', $t['approaching']['reason']);
         $this->assertStringContainsString('Completed', $t['completed']['reason']);
         $this->assertStringContainsString('aborted', $t['cancelled_customer']['reason']);
@@ -546,13 +561,13 @@ class ActionHubWhatsappTest extends TestCase
         $this->assertSame(['scheduled', 'Service Scheduled', 'accepted', '2026-11-10T11:00', 'COO'], [
             $res->json('data.whatsapp.template'), $res->json('data.whatsapp.template_label'), $res->json('data.whatsapp.status'),
             $res->json('data.whatsapp.scheduled_for'), $res->json('data.whatsapp.sent_by')]);
-        $expected[] = "Dear ANANYA KRISHNAN,\n\nYour Snag service has been scheduled for 10 Nov 2026 at 11:00 AM.\n\nWe look forward to assisting you.".$this->closing($T);
+        $expected[] = $this->msg('scheduled_with_assignee', ['customer_name' => 'ANANYA KRISHNAN', 'service_type' => 'Snag', 'service_name' => 'snag', 'date' => '10 Nov 2026', 'time' => '11:00 AM', 'ticket_no' => $T, 'assigned_person' => 'Arif', 'assigned_phone' => '+91 90000 70001']);
 
         // C. Approaching: only once Get Ready (Sat 7 Nov for Tue 10 Nov: Sunday is not a working day).
         $this->sendTemplate($a, 'approaching')->assertStatus(422)->assertJsonPath('error', 'whatsapp_not_available');
         $this->at('2026-11-07 09:00');
         $this->sendTemplate($a, 'approaching')->assertOk()->assertJsonPath('whatsapp.sent', true);
-        $expected[] = "Dear ANANYA KRISHNAN,\n\nYour scheduled Snag service is approaching. Our team is ready to attend to it on 10 Nov 2026 at 11:00 AM.\n\nTicket #: {$T}\n\nIn case of any changes, please inform us immediately through WhatsApp at 6360474741.\n\nRegards,\nPrestige Ventures - Admin";
+        $expected[] = $this->msg('approaching', ['customer_name' => 'ANANYA KRISHNAN', 'service_type' => 'Snag', 'date' => '10 Nov 2026', 'time' => '11:00 AM', 'ticket_no' => $T]);
 
         // F. Rescheduled at the customer's request: the new appointment (latest reschedule).
         $a = $this->api('GET', '/action-hub/actions')->json('data.0');
@@ -561,11 +576,11 @@ class ActionHubWhatsappTest extends TestCase
         $this->assertSame($T, $a['ticket_no']);
         Http::assertSentCount(2); // the reschedule itself sent nothing
         $this->sendTemplate($a, 'rescheduled_customer')->assertOk()->assertJsonPath('whatsapp.sent', true);
-        $expected[] = "Dear ANANYA KRISHNAN,\n\nAs requested, your Snag service has been rescheduled to 20 Nov 2026 at 03:00 PM.".$this->closing($T);
+        $expected[] = $this->msg('rescheduled_customer_with_assignee', ['customer_name' => 'ANANYA KRISHNAN', 'service_type' => 'Snag', 'service_name' => 'snag', 'date' => '20 Nov 2026', 'time' => '03:00 PM', 'ticket_no' => $T, 'assigned_person' => 'Arif', 'assigned_phone' => '+91 90000 70001']);
         // Service Scheduled for the same appointment is the same occasion: not sent again.
         $dup = $this->sendTemplate($a, 'scheduled')->assertOk();
         $this->assertStringStartsWith('Already sent', $dup->json('message'));
-        $this->assertStringContainsString('Rescheduled at Customer', $dup->json('message'));
+        $this->assertStringContainsString('Service Rescheduled - Customer Request', $dup->json('message'));
         Http::assertSentCount(3);
 
         // G. Postponed at the customer's request: while Delayed (the appointment has passed).
@@ -573,21 +588,21 @@ class ActionHubWhatsappTest extends TestCase
         $a = $this->api('GET', '/action-hub/actions')->json('data.0');
         $this->assertSame('Delayed', $a['status']);
         $this->sendTemplate($a, 'postponed_customer')->assertOk()->assertJsonPath('whatsapp.sent', true);
-        $expected[] = "Dear ANANYA KRISHNAN,\n\nAs requested, your Snag service has been postponed.\n\nThe revised date and time will be communicated shortly.".$this->closing($T);
+        $expected[] = $this->msg('postponed_customer', ['customer_name' => 'ANANYA KRISHNAN', 'service_type' => 'Snag', 'ticket_no' => $T]);
         $this->assertStringStartsWith('Already sent', $this->sendTemplate($a, 'delayed_internal')->assertOk()->json('message')); // one delay message per delay
 
         // D. Completed: with the configured Google review link.
         $this->sendTemplate($a, 'completed')->assertStatus(422);
         $a = $this->submit($a, ['status' => 'Completed'])->assertOk()->json('data');
         $this->sendTemplate($a, 'completed')->assertOk()->assertJsonPath('whatsapp.sent', true);
-        $expected[] = "Dear ANANYA KRISHNAN,\n\nThe Snag service has been completed and handed over.\n\nTicket #: {$T}\n\nThank you for the opportunity. We request you to share your valuable feedback here: ".self::FEEDBACK."\n\nRegards,\nPrestige Ventures - Admin";
+        $expected[] = $this->msg('completed', ['customer_name' => 'ANANYA KRISHNAN', 'service_type' => 'Snag', 'ticket_no' => $T, 'feedback_link' => self::FEEDBACK]);
 
         // E. Delayed for internal reasons (admin flags a known delay) — another action, its own ticket.
         $b = $this->create(['action_type' => 'Service', 'customer' => 'Ravi Kumar', 'scheduled_at' => '2026-11-28T10:30'])->json('data');
         $this->assertSame('PV-SV-2611-002', $b['ticket_no']);
         $b = $this->submit($b, ['status' => 'Delayed', 'reason' => 'Material not received'])->assertOk()->json('data');
         $this->sendTemplate($b, 'delayed_internal')->assertOk()->assertJsonPath('whatsapp.sent', true);
-        $expected[] = "Dear RAVI KUMAR,\n\nDue to unforeseen internal constraints, your Service service has been delayed.\n\nThe revised date and time will be communicated shortly. We regret the inconvenience.".$this->closing('PV-SV-2611-002');
+        $expected[] = $this->msg('delayed_internal', ['customer_name' => 'RAVI KUMAR', 'service_type' => 'Service', 'ticket_no' => 'PV-SV-2611-002']);
 
         // H / I. Cancelled: only after Abort; one cancellation message per cancellation.
         $c = $this->create(['action_type' => 'Snag', 'customer' => 'Meera Nair', 'scheduled_at' => '2026-11-29T10:00'])->json('data');
@@ -595,13 +610,13 @@ class ActionHubWhatsappTest extends TestCase
         $c = $this->submit($c, ['status' => 'Abort', 'reason' => 'Customer cancelled'])->assertOk()->json('data');
         $this->sendTemplate($c, 'request_received')->assertStatus(422); // not for a cancelled action
         $this->sendTemplate($c, 'cancelled_customer')->assertOk()->assertJsonPath('whatsapp.sent', true);
-        $expected[] = "Dear MEERA NAIR,\n\nAs requested, your Snag service has been permanently cancelled.\n\nShould you require our assistance in the future, please call or WhatsApp us at 6360474741.".$this->closing('PV-SG-2611-003');
+        $expected[] = $this->msg('cancelled_customer', ['customer_name' => 'MEERA NAIR', 'service_type' => 'Snag', 'ticket_no' => 'PV-SG-2611-003']);
         $this->assertStringStartsWith('Already sent', $this->sendTemplate($c, 'cancelled_internal')->assertOk()->json('message'));
 
         $d = $this->create(['action_type' => 'Installation', 'customer' => 'Arjun Shetty', 'scheduled_at' => '2026-11-30T10:00'])->json('data');
         $d = $this->submit($d, ['status' => 'Abort', 'reason' => 'Site not ready'])->assertOk()->json('data');
         $this->sendTemplate($d, 'cancelled_internal')->assertOk()->assertJsonPath('whatsapp.sent', true);
-        $expected[] = "Dear ARJUN SHETTY,\n\nAs communicated separately, your Installation service has been permanently cancelled.\n\nShould you require our assistance in the future, please call or WhatsApp us at 6360474741.".$this->closing('PV-INSTL-2611-004');
+        $expected[] = $this->msg('cancelled_internal', ['customer_name' => 'ARJUN SHETTY', 'service_type' => 'Installation', 'ticket_no' => 'PV-INSTL-2611-004']);
 
         // Exactly these messages, in this order, all to the saved number, each action with its one ticket.
         $this->assertSame($expected, $this->bodies());
@@ -610,8 +625,8 @@ class ActionHubWhatsappTest extends TestCase
         $this->assertSame(['PV-SG-2611-001'], Message::where('action_id', $a['id'])->distinct()->pluck('ticket_no')->all());
         // History: who, which message, which ticket — never the text or the full number.
         $events = ActionEvent::where('event', 'whatsapp_accepted')->orderBy('id')->get();
-        $this->assertSame(['Service Scheduled', 'Service Date Approaching – Confirmation', 'Rescheduled at Customer’s Request – Revised Date Confirmed', 'Postponed at Customer’s Request – Date to Follow',
-            'Service Completed & Handover Done', 'Service Delayed – Revised Date to Be Communicated', 'Cancelled at Customer’s Request', 'Cancelled – Internal Decision'],
+        $this->assertSame(['Service Scheduled', 'Service Visit Reminder', 'Service Rescheduled - Customer Request', 'Service Postponed - Date Awaited',
+            'Service Completed', 'Service Delayed - Prestige Ventures', 'Service Cancelled - Customer Request', 'Service Closed - Prestige Ventures'],
             $events->map(fn ($e) => $e->details['message_label'])->all());
         $this->assertSame(['COO', '20 Nov 2026, 15:00'], [$events[2]->user_name, $events[2]->details['scheduled_for']]);
         $log = json_encode(ActionEvent::all()->toArray()).json_encode(Message::all()->toArray());
@@ -638,7 +653,8 @@ class ActionHubWhatsappTest extends TestCase
 
         // Reviewed again: sent with the new date.
         $this->sendTemplate($a, 'scheduled')->assertOk()->assertJsonPath('whatsapp.sent', true);
-        $this->assertStringContainsString('scheduled for 12 Nov 2026 at 09:00 AM.', $this->bodies()[0]);
+        $this->assertStringContainsString("Date: 12 Nov 2026
+Time: 09:00 AM", $this->bodies()[0]);
     }
 
     public function test_a_failed_message_is_retried_with_the_same_ticket_and_sent_once(): void
@@ -698,7 +714,7 @@ class ActionHubWhatsappTest extends TestCase
         $this->assertSame(['whatsapp_unavailable', ['WHATSAPP_TOKEN']], [$p['unavailable']['code'], $p['unavailable']['missing_settings']]);
         $res = $this->sendTemplate($a, 'completed')->assertStatus(503);
         $this->assertStringEndsWith('Nothing was sent.', $res->json('message'));
-        $this->assertSame('Service Completed & Handover Done', ActionEvent::where('event', 'whatsapp_not_configured')->latest('id')->first()->details['message_label']);
+        $this->assertSame('Service Completed', ActionEvent::where('event', 'whatsapp_not_configured')->latest('id')->first()->details['message_label']);
         Http::assertNothingSent();
         $this->assertSame(0, Message::where('template', 'completed')->count());
     }
@@ -787,7 +803,8 @@ class ActionHubWhatsappTest extends TestCase
 
     public function test_a_message_without_an_approved_meta_template_is_preview_only(): void
     {
-        config(['action_hub.whatsapp.allow_session_text' => false, 'action_hub.whatsapp.templates.scheduled.meta' => 'ah_service_scheduled']);
+        config(['action_hub.whatsapp.allow_session_text' => false, 'action_hub.whatsapp.templates.scheduled.meta' => 'ah_service_scheduled',
+            'action_hub.whatsapp.templates.scheduled.with_assignee.meta' => 'ah_service_scheduled_assignee']);
         $this->accept();
         $a = $this->create()->json('data');
 
@@ -796,6 +813,8 @@ class ActionHubWhatsappTest extends TestCase
         $this->assertNull($t['scheduled']['template_problem']);
         $cfg = $this->api('GET', '/action-hub/actions')->json('config');
         $this->assertNotContains('WHATSAPP_AH_TEMPLATE_SCHEDULED', $cfg['whatsapp_templates_missing']);
+        $this->assertNotContains('WHATSAPP_AH_TEMPLATE_SCHEDULED_ASSIGNEE', $cfg['whatsapp_templates_missing']);
+        $this->assertContains('WHATSAPP_AH_TEMPLATE_RESCHEDULED_ASSIGNEE', $cfg['whatsapp_templates_missing']);
         $this->assertContains('WHATSAPP_AH_TEMPLATE_GENERAL', $cfg['whatsapp_templates_missing']);
 
         $res = $this->send($a)->assertStatus(503); // Request Received: no approved template
@@ -804,7 +823,9 @@ class ActionHubWhatsappTest extends TestCase
         Http::assertNothingSent();
 
         $this->sendTemplate($a, 'scheduled')->assertOk()->assertJsonPath('whatsapp.sent', true); // approved template set: sent as that template
-        Http::assertSent(fn (HttpRequest $r) => $r['type'] === 'template' && $r['template']['name'] === 'ah_service_scheduled');
+        // A Snag uses the version with the assigned person's name and number (its own approved template).
+        Http::assertSent(fn (HttpRequest $r) => $r['type'] === 'template' && $r['template']['name'] === 'ah_service_scheduled_assignee'
+            && array_slice(array_column($r['template']['components'][0]['parameters'], 'text'), -2) === ['Arif', '+91 90000 70001']);
         Http::assertSentCount(1);
     }
 
@@ -887,5 +908,159 @@ class ActionHubWhatsappTest extends TestCase
         foreach (['SCHEDULED INSTALLATION' => 'Installation', ' snag ' => 'Snag', 'Task' => null, 'Other' => null, 'Scheduled Measurements' => null, 'Measurements Scheduled' => null, 'Measurement' => null, 'Contact Lead' => null] as $given => $value) {
             $this->assertSame($value, ActionHubWhatsapp::serviceAction($given), $given);
         }
+    }
+
+    // ── Team contacts: assigned person's contact number (2026-11-18) ──
+
+    public function test_team_contacts_are_seeded_and_people_can_be_added_and_numbers_updated_with_validation(): void
+    {
+        // The seven existing names are kept, in order; existing assignments keep working.
+        $cfg = $this->api('GET', '/action-hub/actions')->json('config');
+        $this->assertSame(['Ashu', 'Aamir', 'Arif', 'Faisal', 'FMW', 'Hadi', 'Akram'], $cfg['assignees']);
+        $this->assertSame(['Ashu', 'Aamir', 'Arif', 'Faisal', 'FMW', 'Hadi', 'Akram'], array_column($cfg['assignee_contacts'], 'name'));
+        $this->assertSame(['Snag', 'Service'], $cfg['assignee_contact_actions']);
+        $old = $this->create(['assigned_to' => 'Hadi'])->json('data');
+
+        // Add a person; the number is normalised to 10 digits and offered at once.
+        $res = $this->api('POST', '/action-hub/assignees', ['name' => '  Ravi   Kumar ', 'phone' => '+91 90000-70009'])->assertCreated();
+        $added = collect($res->json('assignee_contacts'))->last();
+        $this->assertSame(['Ravi Kumar', '9000070009'], [$added['name'], $added['phone']]);
+        $this->assertSame('Ravi Kumar', $this->create(['assigned_to' => 'Ravi Kumar', 'action_type' => 'Service'])->json('data.assigned_to'));
+
+        // Validation: duplicate name (any case), invalid numbers, HTML; a person can also be added without a number.
+        $this->api('POST', '/action-hub/assignees', ['name' => 'arif'])->assertStatus(422)->assertJsonValidationErrors('name');
+        foreach (['12345', '5000070009', '90000700091', 'abc'] as $bad) {
+            $this->api('POST', '/action-hub/assignees', ['name' => 'New Person', 'phone' => $bad])->assertStatus(422)->assertJsonValidationErrors('phone');
+        }
+        $this->api('POST', '/action-hub/assignees', ['name' => '<b>x</b>'])->assertStatus(422)->assertJsonValidationErrors('name');
+        $this->api('POST', '/action-hub/assignees', ['name' => 'No Number'])->assertCreated();
+        $this->assertNull(Assignee::where('name', 'No Number')->value('phone'));
+
+        // Update and clear a number (same validation); the name never changes.
+        $hadi = Assignee::where('name', 'Hadi')->first();
+        $this->api('PUT', "/action-hub/assignees/{$hadi->id}", ['phone' => '9000070005'])->assertOk()->assertJsonPath('message', 'Contact number saved for Hadi.');
+        $this->api('PUT', "/action-hub/assignees/{$hadi->id}", ['phone' => '123'])->assertStatus(422)->assertJsonValidationErrors('phone');
+        $this->assertSame(['Hadi', '9000070005'], [$hadi->fresh()->name, $hadi->fresh()->phone]);
+        $this->api('PUT', "/action-hub/assignees/{$hadi->id}", ['phone' => ''])->assertOk();
+        $this->assertNull($hadi->fresh()->phone);
+
+        // The existing action is untouched; admins only.
+        $this->assertSame('Hadi', Action::find($old['id'])->assigned_to);
+        $partner = User::create(['name' => 'Partner', 'phone' => '9000000002', 'password' => 'Correct-Horse-9!', 'role' => 'referral_partner', 'is_active' => 1]);
+        $this->assertContains($this->api('POST', '/action-hub/assignees', ['name' => 'Sneaky'], $partner)->status(), [401, 403]);
+    }
+
+    public function test_deleting_a_team_contact_moves_it_to_history_keeps_its_actions_and_restore_brings_it_back(): void
+    {
+        $this->accept();
+        $a = $this->create(['action_type' => 'Service', 'assigned_to' => 'Aamir'])->json('data'); // Aamir: +91 90000 70002
+        $aamir = Assignee::where('name', 'Aamir')->first();
+
+        // Delete → Team contact history (soft delete): the record and its number are kept.
+        $res = $this->api('DELETE', "/action-hub/assignees/{$aamir->id}")->assertOk();
+        $this->assertStringContainsString('Aamir moved to Team contact history. 1 open action is still assigned', $res->json('message'));
+        $this->assertNotContains('Aamir', $res->json('assignees'));
+        $this->assertSame([['Aamir', '9000070002']], array_map(fn ($p) => [$p['name'], $p['phone']], $res->json('deleted_assignee_contacts')));
+        $this->assertSoftDeleted('action_hub_assignees', ['id' => $aamir->id, 'name' => 'Aamir', 'phone' => '9000070002']);
+        $cfg = $this->api('GET', '/action-hub/actions')->json('config');
+        $this->assertNotContains('Aamir', $cfg['assignees']);
+        $this->assertSame(['Aamir'], array_column($cfg['deleted_assignee_contacts'], 'name'));
+
+        // Not offered for new actions; the existing action keeps its assignment and can still be saved with it.
+        $this->create(['assigned_to' => 'Aamir'], 422)->assertJsonValidationErrors('assigned_to');
+        $this->assertSame('Aamir', Action::find($a['id'])->assigned_to);
+        $saved = $this->submit($this->api('GET', '/action-hub/actions')->json('data.0'), ['description' => 'Still Aamir'])->assertOk()->json('data');
+        $this->assertSame('Aamir', $saved['assigned_to']);
+        $this->assertTrue(ActionEvent::where('action_id', $a['id'])->where('new_assignee', 'Aamir')->exists()); // history intact
+        // The filter still finds the history person's actions.
+        $this->create(['assigned_to' => 'Arif']); // another person's action, filtered out
+        $this->assertSame([$a['id']], array_column($this->api('GET', '/action-hub/actions?assignee=Aamir')->assertOk()->json('data'), 'id'));
+        // A message never asks the customer to call someone who was removed.
+        $t = collect($this->preview($a)->json('data.templates'))->firstWhere('key', 'scheduled');
+        $this->assertFalse($t['available']);
+        $this->assertStringContainsString('Aamir was removed from Team contacts', $t['reason']);
+        // Adding the same name again points to Restore instead of making a duplicate.
+        $this->api('POST', '/action-hub/assignees', ['name' => 'aamir'])->assertStatus(422)->assertJsonPath('errors.name.0', 'Aamir is in Team contact history. Restore them there instead (their saved number comes back too).');
+
+        // Restore: the same record, name and number, active again.
+        $this->api('POST', "/action-hub/assignees/{$aamir->id}/restore")->assertOk()->assertJsonPath('message', 'Aamir restored to Team contacts.');
+        $this->assertSame(['Aamir', '9000070002', null], [$aamir->fresh()->name, $aamir->fresh()->phone, $aamir->fresh()->deleted_at]);
+        $this->assertContains('Aamir', $this->api('GET', '/action-hub/actions')->json('config.assignees'));
+        $this->assertSame(201, $this->create(['assigned_to' => 'Aamir'])->status());
+        $this->assertTrue(collect($this->preview($a)->json('data.templates'))->firstWhere('key', 'scheduled')['available']);
+        $this->api('POST', "/action-hub/assignees/{$aamir->id}/restore")->assertNotFound(); // only history entries can be restored
+        $this->assertSame(1, Assignee::withTrashed()->where('name', 'Aamir')->count()); // never duplicated
+    }
+
+    public function test_the_last_active_team_contact_cannot_be_deleted(): void
+    {
+        $ids = Assignee::pluck('id')->all();
+        foreach (array_slice($ids, 1) as $id) {
+            $this->api('DELETE', "/action-hub/assignees/{$id}")->assertOk();
+        }
+        $this->api('DELETE', "/action-hub/assignees/{$ids[0]}")->assertStatus(422);
+        $this->assertSame(1, count($this->api('GET', '/action-hub/actions')->json('config.assignees')));
+        $this->assertSame(count($ids), Assignee::withTrashed()->count()); // nothing erased
+    }
+
+    public function test_snag_and_service_scheduled_messages_carry_the_assigned_persons_name_and_number(): void
+    {
+        $this->accept();
+        foreach (['Service' => 'PV-SV-2611-001', 'Snag' => 'PV-SG-2611-002'] as $type => $ticket) {
+            $a = $this->create(['action_type' => $type, 'assigned_to' => 'Aamir'])->json('data');
+            $p = $this->preview($a)->assertOk()->json('data');
+            $t = collect($p['templates'])->keyBy('key');
+            $this->assertSame(['name' => 'Aamir', 'phone' => '+91 90000 70002', 'in_messages' => true, 'problem' => null], $p['assignee'], $type);
+            $this->assertTrue($t['scheduled']['available'], $type);
+            $this->assertSame($this->msg('scheduled_with_assignee', ['customer_name' => 'ANANYA KRISHNAN', 'service_type' => $type, 'service_name' => strtolower($type), 'date' => '10 Nov 2026',
+                'time' => '11:00 AM', 'ticket_no' => $ticket, 'assigned_person' => 'Aamir', 'assigned_phone' => '+91 90000 70002']), $t['scheduled']['text'], $type);
+            // Only the assigned person's number; no other team contact appears.
+            $this->assertStringNotContainsString('90000 70001', $t['scheduled']['text'], $type);
+            // Other messages are unchanged (no contact lines).
+            $this->assertStringNotContainsString('Assigned Person', $t['request_received']['text'], $type);
+            // The activity is named once: "Your service / snag has been scheduled for:".
+            $this->assertStringContainsString('Your '.strtolower($type).' has been scheduled for:', $t['scheduled']['text'], $type);
+            $this->assertStringNotContainsString("$type service", $t['scheduled']['text'], $type);
+            $this->sendTemplate($a, 'scheduled')->assertOk()->assertJsonPath('whatsapp.sent', true);
+        }
+        $this->assertStringContainsString("Assigned Person: Aamir\nContact Number: +91 90000 70002", $this->bodies()[1]);
+
+        // A changed number is used from then on (stored once, centrally).
+        Assignee::where('name', 'Aamir')->update(['phone' => '9000070008']);
+        $a = $this->create(['action_type' => 'Service', 'assigned_to' => 'Aamir'])->json('data');
+        $this->assertStringContainsString('Contact Number: +91 90000 70008', collect($this->preview($a)->json('data.templates'))->firstWhere('key', 'scheduled')['text']);
+
+        // Scheduled Installation keeps the approved message without the contact lines.
+        $i = $this->create(['action_type' => 'Installation', 'assigned_to' => 'Aamir'])->json('data');
+        $p = $this->preview($i)->json('data');
+        $this->assertFalse($p['assignee']['in_messages']);
+        $this->assertStringNotContainsString('Assigned Person', collect($p['templates'])->firstWhere('key', 'scheduled')['text']);
+    }
+
+    public function test_a_missing_assignee_number_blocks_the_scheduled_message_instead_of_an_incomplete_one(): void
+    {
+        $this->accept();
+        $a = $this->create(['action_type' => 'Service', 'assigned_to' => 'Hadi'])->json('data'); // Hadi: no number saved
+        $p = $this->preview($a)->assertOk()->json('data');
+        $t = collect($p['templates'])->keyBy('key');
+        $this->assertFalse($t['scheduled']['available']);
+        $this->assertSame('', $t['scheduled']['text']);
+        $this->assertStringContainsString('No contact number is saved for Hadi', $t['scheduled']['reason']);
+        $this->assertStringContainsString('No contact number is saved for Hadi', $p['assignee']['problem']);
+        $this->assertTrue($t['request_received']['available']); // other messages still work
+
+        $res = $this->sendTemplate($a, 'scheduled')->assertStatus(422);
+        $this->assertSame('whatsapp_not_available', $res->json('error'));
+        Http::assertNothingSent();
+
+        // Once the number is saved, the message is complete and can be sent.
+        Assignee::where('name', 'Hadi')->update(['phone' => '9000070005']);
+        $this->assertStringContainsString("Assigned Person: Hadi\nContact Number: +91 90000 70005",
+            collect($this->preview($a)->json('data.templates'))->firstWhere('key', 'scheduled')['text']);
+        $this->sendTemplate($a, 'scheduled')->assertOk()->assertJsonPath('whatsapp.sent', true);
+
+        // A Task / Other action never needs a number (General Message only).
+        $task = $this->create(['action_type' => 'Task', 'assigned_to' => 'Akram'])->json('data');
+        $this->assertFalse($this->preview($task)->json('data.assignee.in_messages'));
     }
 }

@@ -125,9 +125,13 @@ class LeadController extends Controller
     /** Prepare click-to-chat drafts for the chosen recipients (saved on the lead). Nothing is sent. */
     public function whatsapp(Request $request, Lead $lead): JsonResponse
     {
-        $data = $request->validate(['to_partner' => ['required', 'boolean'], 'to_customer' => ['required', 'boolean']]);
+        $data = $request->validate([
+            'to_partner' => ['required', 'boolean'], 'to_customer' => ['required', 'boolean'],
+            // Call Back Requested messages: the {date} the customer asked to be called on (used for this draft only).
+            'callback_date' => ['nullable', 'date_format:Y-m-d'],
+        ], ['callback_date.date_format' => 'Enter a valid call-back date.']);
         $lead->load('partner');
-        $drafts = LeadWorkflow::whatsappDrafts($lead, (bool) $data['to_partner'], (bool) $data['to_customer']);
+        $drafts = LeadWorkflow::whatsappDrafts($lead, (bool) $data['to_partner'], (bool) $data['to_customer'], null, $data['callback_date'] ?? null);
         if ($drafts['problem']) {
             return response()->json(['message' => $drafts['problem']], 422);
         }
@@ -168,6 +172,8 @@ class LeadController extends Controller
 
         $rules = array_filter([
             'client_name'         => [$update ? 'sometimes' : null, 'required', 'string', 'max:255'],
+            // Optional; used by the approved lead WhatsApp messages ({project_name}).
+            'project_name'        => ['sometimes', 'nullable', 'string', 'max:255', 'not_regex:/[<>]/'],
             'client_phone'        => [$update ? 'sometimes' : null, 'required', 'digits:10'],
             'type'                => [$update ? 'sometimes' : null, 'required', Rule::in(['B2B', 'B2C'])],
             // A referral partner, or an administrator holding a partner profile (dual role; e.g. their own submitted leads).

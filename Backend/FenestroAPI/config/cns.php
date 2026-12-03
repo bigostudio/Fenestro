@@ -12,9 +12,14 @@
 | - Order of 'statuses' = column order on the CNS Dashboard and order form.
 | - 'default' must be one of 'options'.
 | - 'done' values show green (no further action); everything else shows red.
+| - 'replace' (optional): selecting the key saves the value instead (e.g. PROFILE AVAILABLE:
+|   AWAITING DELIVERY → ORDER GASKET FOR COLOR PROFILE).
 | - Removing an option that is already saved on an order makes that order fall
 |   back to 'default' when displayed, so change options with care.
 */
+
+// Approved WhatsApp messages (COMMUNICATION.docx) — their wording lives only in whatsapp_messages.php.
+$wa = require __DIR__.'/whatsapp_messages.php';
 
 return [
 
@@ -38,9 +43,14 @@ return [
         // legacy_labels) — the stored value is kept until a status is chosen.
         'comm' => [
             'label'   => 'PROJ STATUS COMM',
+            // INST SCHD / INST POSTPONED / INST RESCHD (2026-11-14): installation scheduled, postponed at
+            // the customer's request, rescheduled at the customer's request — each opens its approved message.
+            // PRODUCTION COMPLETED (2026-11-18): production finished; opens the Production Completed message.
+            // It only reports progress: it does not complete or archive the project (PROJECT COMPLETED does).
             'options' => [
                 'QSHARE', 'ADV RCVD', 'PART PAY RCVD', 'FULL PAY RCVD', 'MATRL ARIVD',
-                'PROD STRTD', 'INST STRTD', 'HAND OVER', 'FEEDBACK REQ', 'INSTAL DELAY',
+                'PROD STRTD', 'PRODUCTION COMPLETED', 'INST SCHD', 'INST STRTD', 'HAND OVER', 'FEEDBACK REQ', 'INSTAL DELAY',
+                'INST POSTPONED', 'INST RESCHD',
                 'YET TO SHARE', 'PROJECT COMPLETED', 'PROJECT ABORT',
             ],
             'legacy'        => ['NO', 'YES', 'YET TO START'],
@@ -49,12 +59,18 @@ return [
             'done'    => [
                 'YES', 'PROJECT COMPLETED', 'PROJECT ABORT',
                 'QSHARE', 'ADV RCVD', 'PART PAY RCVD', 'FULL PAY RCVD', 'MATRL ARIVD',
-                'PROD STRTD', 'INST STRTD', 'HAND OVER', 'FEEDBACK REQ', 'INSTAL DELAY',
+                'PROD STRTD', 'PRODUCTION COMPLETED', 'INST SCHD', 'INST STRTD', 'HAND OVER', 'FEEDBACK REQ', 'INSTAL DELAY',
+                'INST POSTPONED', 'INST RESCHD',
             ],
         ],
         'profile' => [
             'label'   => 'PROFILE AVAILABLE',
             'options' => ['YET TO ORDER', 'AWAITING DELIVERY', 'AVAILABLE'],
+            // Approved 2026-12-02: choosing AWAITING DELIVERY in this column saves ORDER GASKET FOR COLOR
+            // PROFILE (the next action), which the column then shows. Applied by the server on every save
+            // (OrderManagement::normaliseStatuses), so the order form, the board and the cards all agree.
+            // It is a pending (red) status, like AWAITING DELIVERY. Only this column; GLASS AVAILABLE etc. unchanged.
+            'replace' => ['AWAITING DELIVERY' => 'ORDER GASKET FOR COLOR PROFILE'],
             'default' => 'YET TO ORDER',
             'done'    => ['AVAILABLE'],
         ],
@@ -138,31 +154,30 @@ return [
         // number instead of the customer's. Leave empty in production.
         'test_recipient' => env('WHATSAPP_DRAFT_TEST_RECIPIENT'),
 
-        // ONLY approved messages belong here; every other status/value produces
-        // no draft. Wording approved by Prestige Ventures on 2026-10-21.
-        // Placeholders (filled from the order; a draft is never built with a
-        // missing value — the admin is told what is missing instead):
-        //   {customer_name}       customer name
-        //   {project_name}        project name
-        //   {advance_amount}      first receipt (by date) — the advance
-        //   {payment_amount}      latest receipt (by date) — the most recent payment
-        //   {installation_date}   order's expected installation date
-        //   {google_review_link}  google_review_url below
-        // Templates hold the message body only: 'signature' below is appended
-        // to every draft (OrderManagement::withSignature), so do not add a
-        // sign-off here.
+        // PROJ STATUS COMM → approved message (COMMUNICATION.docx → Customer & Orders). Only these
+        // statuses open a draft; every other status/value produces none. Placeholders are filled from
+        // the order and a draft is never built with a missing value — the admin is told what to add:
+        //   {customer_name} {project_name}   order's customer / project
+        //   {amount}                         ADV RCVD: the advance (first payment); PART PAY RCVD: the latest payment
+        //   {date}                           the order's installation date (asked for in the draft panel when missing)
+        //   {feedback_link}                  google_review_url below
+        // The approved texts carry their own sign-off ("Regards, Prestige Ventures – …").
         'templates' => [
             'comm' => [
-                'QSHARE'        => "Dear {customer_name},\n\nYour quotation has been shared. We look forward to your confirmation.",
-                'ADV RCVD'      => "Dear {customer_name},\n\nYour advance payment of amount {advance_amount} towards uPVC window/doors for project {project_name} has been received.",
-                'PART PAY RCVD' => "Dear {customer_name},\n\nPayment of amount {payment_amount} has been received. Please find your updated ledger statement.",
-                'FULL PAY RCVD' => "Dear {customer_name},\n\nFull payment received towards your project {project_name}. Please find your final ledger statement.",
-                'MATRL ARIVD'   => "Dear {customer_name},\n\nMaterial for your project {project_name} has arrived. Production will begin shortly.",
-                'PROD STRTD'    => "Dear {customer_name},\n\nProduction has started for your {project_name} project. Expected installation date: {installation_date}.",
-                'INST STRTD'    => "Dear {customer_name},\n\nInstallation of uPVC windows/doors has started for your project {project_name}.",
-                'HAND OVER'     => "Dear {customer_name},\n\nInstallation and project {project_name} handover are complete.\n\nThank you for choosing us!",
-                'FEEDBACK REQ'  => "Dear {customer_name},\n\nWe value your feedback. Kindly share your experience on: {google_review_link}",
-                'INSTAL DELAY'  => "Dear {customer_name},\n\nPlease confirm your installation date at the earliest. Delays affect our planned schedules and financial commitments.",
+                'QSHARE'         => $wa['order']['quotation_shared']['text'],
+                'ADV RCVD'       => $wa['order']['advance_received']['text'],
+                'PART PAY RCVD'  => $wa['order']['part_payment_received']['text'],
+                'FULL PAY RCVD'  => $wa['order']['full_payment_received']['text'],
+                'MATRL ARIVD'    => $wa['order']['material_arrived']['text'],
+                'PROD STRTD'     => $wa['order']['production_started']['text'],
+                'PRODUCTION COMPLETED' => $wa['order']['production_completed']['text'],
+                'INST SCHD'      => $wa['order']['installation_scheduled']['text'],
+                'INST STRTD'     => $wa['order']['installation_started']['text'],
+                'HAND OVER'      => $wa['order']['handover_completed']['text'],
+                'FEEDBACK REQ'   => $wa['order']['feedback_request']['text'],
+                'INSTAL DELAY'   => $wa['order']['installation_delayed_internal']['text'],
+                'INST POSTPONED' => $wa['order']['installation_postponed_customer']['text'],
+                'INST RESCHD'    => $wa['order']['installation_rescheduled_customer']['text'],
             ],
             // PRODUCTION STATUS no longer opens a draft (PROD STRTD above is the
             // single production message).
@@ -173,28 +188,18 @@ return [
         // is not set, FEEDBACK REQ saves the status but no draft is opened.
         'google_review_url' => env('CNS_GOOGLE_REVIEW_URL'),
 
-        // Company signature closing EVERY WhatsApp message built by the portal
-        // (CNS status drafts, statements, payment reminders). Change it here
-        // only; the browser-built partner/ops messages use the same text in
-        // Fenestro-Client/src/utils/whatsapp.ts.
-        'signature' => "Thanks,\nPrestige Ventures – Customer Support\n(A uPVC Windows & Doors Manufacturing Company)",
-
-        // Receivables / Archive → Send Statement: message pre-filled in the
-        // customer's WhatsApp chat (wa.me click-to-chat) and offered with the
-        // statement PDF in the device's share sheet. The admin attaches/sends
-        // it in WhatsApp; nothing is sent by the server. Wording from the
-        // 2026-10-22 request. {order_id} is the project ID.
-        //   statement_template          money still due
-        //   statement_template_paid     fully paid: thank-you, no payment request
-        //   statement_template_aborted  PROJECT ABORT: payments, refunds, amount retained, balance ₹0
-        'statement_template' => "Dear {customer_name},\n\nGreetings from Prestige Ventures.\n\nPlease find your payment statement for {project_name} (Project ID: {order_id}).\n\nInvoice Amount: {invoice_amount}\nTotal Received: {received_amount}\nOutstanding Balance: {outstanding_amount}\n\nThe statement contains the payment details recorded for your project. Kindly review it and let us know if you have any questions.",
-        'statement_template_paid' => "Dear {customer_name},\n\nGreetings from Prestige Ventures.\n\nPlease find your payment statement for {project_name} (Project ID: {order_id}).\n\nInvoice Amount: {invoice_amount}\nTotal Received: {received_amount}\nOutstanding Balance: {outstanding_amount}\n\nThis project is fully paid and the outstanding balance is ₹0. Thank you for completing your payments. The statement contains the complete payment history for your records.",
-        'statement_template_aborted' => "Dear {customer_name},\n\nGreetings from Prestige Ventures.\n\nPlease find the payment statement for {project_name} (Project ID: {order_id}). This project has been closed.\n\nInvoice Amount: {invoice_amount}\nTotal Payments: {payments_amount}\nTotal Refunded: {refunded_amount}\nNet Amount Retained: {received_amount}\nBalance After Abort: {outstanding_amount}\n\nThe statement lists every payment and refund we have recorded for this project. Please let us know if you have any questions about it.",
-
-        // Receivables → Reminder: payment reminder pre-filled in the customer's WhatsApp
-        // chat (click-to-chat; the admin presses Send). Wording from the 2026-10-29 request.
-        // {outstanding_amount} prints as ₹55,000.
-        'reminder_template' => "Dear {customer_name},\n\nGreetings!\n\nThis is a gentle reminder to kindly clear the pending balance amount of {outstanding_amount} at the earliest.\n\nThank you for your continued support and cooperation.",
+        // Receivables / Archive → Send Statement and Receivables → Reminder: approved messages
+        // (COMMUNICATION.docx → Receivables & Archive), pre-filled in the customer's WhatsApp chat
+        // (click-to-chat) and offered with the statement PDF in the device's share sheet. The admin
+        // sends them in WhatsApp; nothing is sent by the server.
+        //   statement_template          balance due (also a written-off balance, shown as ₹0)
+        //   statement_template_paid     fully paid
+        //   statement_template_aborted  PROJECT ABORT: payments, refunds, net amount retained, balance
+        //   reminder_template           payment reminder
+        'statement_template' => $wa['receivables']['statement_balance_due']['text'],
+        'statement_template_paid' => $wa['receivables']['statement_fully_paid']['text'],
+        'statement_template_aborted' => $wa['receivables']['statement_aborted']['text'],
+        'reminder_template' => $wa['receivables']['payment_reminder']['text'],
 
         // Statement messages for Send Statement. The click-to-chat workflow only
         // pre-fills a chat the admin sends by hand, so it is on by default.
@@ -243,6 +248,6 @@ return [
     ],
     'archive_after_days' => 0,
 
-    // Orders/profiles whose ID starts with this are demo data (`php artisan orders:demo`).
+    // Orders/profiles whose ID starts with this are demo data (never sent a WhatsApp message).
     'demo_prefix' => 'PV-DEMO-',
 ];

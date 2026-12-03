@@ -8,6 +8,7 @@ use App\Jobs\SendPartnerRejectedJob;
 use App\Models\PartnerProfile;
 use App\Models\User;
 use App\Support\PartnerAccount;
+use App\Support\WhatsappMessages;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -39,7 +40,9 @@ class PartnerController extends Controller
             ->get(['id', 'name', 'phone', 'company', 'is_active', 'created_at'])
             ->each(fn (User $u) => $u->setAttribute('account_type', 'partner'));
 
-        $rows = $users->concat($this->staffPartners(PartnerProfile::PENDING))->sortByDesc('created_at')->values();
+        $rows = $users->concat($this->staffPartners(PartnerProfile::PENDING))->sortByDesc('created_at')->values()
+            // Approved "Registration Request Received" message as a WhatsApp draft (opened from the Partners page).
+            ->each(fn (User $u) => $u->setAttribute('whatsapp', WhatsappMessages::partnerDraft($u, 'registration_received')));
 
         return response()->json([
             'data'  => $rows,
@@ -103,8 +106,9 @@ class PartnerController extends Controller
                 return response()->json(['message' => 'Only pending registrations can be updated.'], 422);
             }
             $this->notifyDecision($user, $approve);
+            $named = (clone $user)->forceFill(['name' => $profile->name]); // the partner name on the application
 
-            return response()->json(['message' => 'Partner '.($approve ? 'approved' : 'rejected').' successfully.']);
+            return response()->json(['message' => 'Partner '.($approve ? 'approved' : 'rejected').' successfully.', 'whatsapp_draft' => $this->decisionDraft($named, $approve)]);
         }
 
         if ($user->is_active !== null) {
@@ -116,7 +120,13 @@ class PartnerController extends Controller
         $user->update(['is_active' => (int) $approve]);
         $this->notifyDecision($user, $approve);
 
-        return response()->json(['message' => 'Partner '.($approve ? 'approved' : 'rejected').' successfully.']);
+        return response()->json(['message' => 'Partner '.($approve ? 'approved' : 'rejected').' successfully.', 'whatsapp_draft' => $this->decisionDraft($user, $approve)]);
+    }
+
+    /** Approved "Registration Approved / Rejected" message as a WhatsApp draft — the admin opens it and presses Send. */
+    private function decisionDraft(User $partner, bool $approved): array
+    {
+        return WhatsappMessages::partnerDraft($partner, $approved ? 'registration_approved' : 'registration_rejected');
     }
 
     private function notifyDecision(User $user, bool $approved): void

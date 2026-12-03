@@ -2,6 +2,7 @@
 
 namespace App\Models\OrderManagement;
 
+use App\Support\OrderBilling;
 use App\Support\OrderManagement;
 use Illuminate\Database\Eloquent\Model;
 use App\Models\User;
@@ -411,6 +412,11 @@ class Order extends Model
             // PROJ STATUS COMM colour, decided on the server from the selection time.
             'commFreshUntil' => OrderManagement::iso($this->commFreshUntil()),
             'commFresh'      => $this->isCommFresh(),
+            // Fenestro lead this project came from (Lead Order, or linked in Fenestro Leads); null when none.
+            'leadId'         => $this->lead_id !== null ? (int) $this->lead_id : null,
+            // GST other than 18%: R-GST, Billable Base Value and Billable Total Invoice Value (display only;
+            // never changes the stored amounts). null at 18%. See App\Support\OrderBilling.
+            'billing'        => OrderBilling::forOrder($this->sft, $this->rate, $this->tax),
         ];
 
         // Only present in the prototype once set, so only send them when set.

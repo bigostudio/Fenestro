@@ -41,6 +41,8 @@ final class OrderManagement
                 'legacy'  => array_values($s['legacy'] ?? []),
                 // How legacy values are shown (e.g. NO → "YET TO SHARE"); the stored value is kept.
                 'legacy_labels' => (object) ($s['legacy_labels'] ?? []),
+                // Selecting a key saves its value instead (PROFILE AVAILABLE: AWAITING DELIVERY → ORDER GASKET FOR COLOR PROFILE).
+                'replace' => (object) ($s['replace'] ?? []),
             ];
         }
 
@@ -55,7 +57,9 @@ final class OrderManagement
      */
     public static function statementValues(\App\Models\OrderManagement\Order $order): array
     {
-        return array_map(fn ($f) => self::placeholder($order, $f)[0] ?? '', ['customer_name', 'project_name', 'invoice_amount', 'received_amount', 'outstanding_amount']);
+        // Cloud API template variables (unchanged): amounts with the ₹ sign, e.g. "₹1,18,000".
+        return [trim((string) $order->customer), trim((string) $order->project),
+            self::rupees($order->invoiceAmount()), self::rupees($order->receivedAmount()), self::rupees($order->outstanding())];
     }
 
     /** PROJ STATUS COMM values that close a project (PROJECT COMPLETED, PROJECT ABORT). */
@@ -91,7 +95,8 @@ final class OrderManagement
 
     public static function allowedValues(array $status): array
     {
-        return array_values(array_merge($status['options'], $status['legacy'] ?? []));
+        // Replacement values (e.g. ORDER GASKET FOR COLOR PROFILE) are what gets stored, so they are accepted too.
+        return array_values(array_unique(array_merge($status['options'], $status['legacy'] ?? [], array_values($status['replace'] ?? []))));
     }
 
     public static function isDemoCode(string $code): bool
@@ -101,8 +106,9 @@ final class OrderManagement
 
     /**
      * WhatsApp click-to-chat draft for a status that was just saved, or null
-     * when no template exists for that status/value. Nothing is sent: the
-     * admin opens the link and sends the message themselves.
+     * when no approved message exists for that status/value (config/cns.php →
+     * whatsapp.templates, texts from config/whatsapp_messages.php). Nothing is
+     * sent: the admin opens the link and sends the message themselves.
      */
     public static function whatsappDraft(\App\Models\OrderManagement\Order $order, string $statusKey, string $value): ?array
     {
@@ -111,7 +117,7 @@ final class OrderManagement
             return null;
         }
 
-        return self::buildDraft($order, $template) + [
+        return self::buildDraft($order, $template, $value) + [
             'status_key'   => $statusKey,
             'status_label' => config("cns.statuses.$statusKey.label", $statusKey),
             'value'        => $value,
@@ -121,8 +127,8 @@ final class OrderManagement
     /** Draft that accompanies a PDF payment statement (Receivables / Archive → Send Statement). */
     public static function statementDraft(\App\Models\OrderManagement\Order $order): array
     {
-        // Aborted: neutral wording (no payment demand, no refund implied). Fully paid:
-        // thank-you wording (no payment request). Otherwise the statement with the balance due.
+        // Approved statement messages (COMMUNICATION.docx → Receivables & Archive): aborted project,
+        // fully paid, or balance due (a written-off balance also uses "balance due", showing ₹0).
         $template = $order->isAborted() ? 'statement_template_aborted'
             : ($order->outstanding() <= 0 && $order->written_off !== 'Yes' ? 'statement_template_paid' : 'statement_template');
 
@@ -148,21 +154,25 @@ final class OrderManagement
     }
 
     /**
-     * Fill a template from the order. If any placeholder has no value, no
+     * Fill an approved message from the order. If any placeholder has no value, no
      * text or link is produced — 'missing' says what to add instead, so a
-     * customer never receives "undefined", "null" or a guessed value.
+     * customer never receives "undefined", "null" or a guessed value. The approved
+     * texts carry their own sign-off, so nothing is appended.
+     * $context: the status value the message is for ({amount} = the advance for ADV RCVD,
+     * the latest payment for PART PAY RCVD).
      */
-    private static function buildDraft(\App\Models\OrderManagement\Order $order, string $template): array
+    private static function buildDraft(\App\Models\OrderManagement\Order $order, string $template, ?string $context = null): array
     {
         $values = [];
         $missing = [];
-        preg_match_all('/\{([a-z_]+)\}/', $template, $m);
-        foreach (array_unique($m[1]) as $field) {
-            [$value, $problem] = self::placeholder($order, $field);
+        foreach (WhatsappMessages::placeholders($template) as $field) {
+            [$value, $problem] = self::placeholder($order, $field, $context);
+            // {date} is the installation date: reported as such so the admin can set it in the draft panel.
+            $name = $field === 'date' ? 'installation_date' : $field;
             if ($problem !== null) {
-                $missing[$field] = $problem;
+                $missing[$name] = $problem;
             } else {
-                $values['{'.$field.'}'] = $value;
+                $values[$field] = $value;
             }
         }
 
@@ -180,28 +190,7 @@ final class OrderManagement
             ];
         }
 
-        return self::addressDraft($order, self::withSignature(strtr($template, $values))) + ['missing' => []];
-    }
-
-    /**
-     * Close a WhatsApp message with the company signature (cns.whatsapp.signature),
-     * exactly once. An older sign-off at the end ("Regards,\nPrestige Ventures – …")
-     * is replaced so a customised template never ends with two sign-offs.
-     */
-    public static function withSignature(string $text): string
-    {
-        $signature = trim((string) config('cns.whatsapp.signature'));
-        $text = rtrim($text);
-        if ($signature === '') {
-            return $text;
-        }
-        $flat = fn (string $v) => preg_replace('/\s+/u', ' ', $v);
-        if (str_contains($flat($text), $flat($signature))) {
-            return $text;
-        }
-        $text = preg_replace('/\n+(?:(?:Regards|Warm regards|Best regards|Thanks|Thank you)[!,.]?\n)?Prestige Ventures\b[^\n]*$/u', '', $text);
-
-        return rtrim($text)."\n\n".$signature;
+        return self::addressDraft($order, (string) WhatsappMessages::fill($template, $values)['text']) + ['missing' => []];
     }
 
     /**
@@ -213,9 +202,13 @@ final class OrderManagement
         return mb_strtoupper(trim((string) $value));
     }
 
-    /** @return array{0: ?string, 1: ?string} [value, problem-if-missing] */
-    private static function placeholder(\App\Models\OrderManagement\Order $order, string $field): array
+    /**
+     * @return array{0: ?string, 1: ?string} [value, problem-if-missing]
+     * Amounts are written after the ₹ in the approved texts, so they come without the sign ("1,18,000").
+     */
+    private static function placeholder(\App\Models\OrderManagement\Order $order, string $field, ?string $context = null): array
     {
+        $money = fn (float $v) => [WhatsappMessages::money($v), null];
         switch ($field) {
             case 'customer_name':
             case 'customer':
@@ -228,7 +221,17 @@ final class OrderManagement
 
                 return $v !== '' ? [$v, null] : [null, 'The project name is missing on this order.'];
             case 'order_id':
+            case 'project_id':
                 return [$order->code, null];
+            case 'amount':
+                // ADV RCVD → the advance (first payment); PART PAY RCVD → the latest payment.
+                $r = $context === 'ADV RCVD' ? $order->advanceReceipt() : $order->latestReceipt();
+
+                return $r ? $money((float) $r->amount) : [null, 'No payment receipt is recorded on this order yet — add it in Customer & Orders first.'];
+            case 'date':
+                return $order->installation_date
+                    ? [$order->installation_date->format('d M Y'), null]
+                    : [null, 'The installation date is not set for this order.'];
             case 'advance_amount':
                 $r = $order->advanceReceipt();
 
@@ -241,22 +244,23 @@ final class OrderManagement
                 return $order->installation_date
                     ? [$order->installation_date->format('d M Y'), null]
                     : [null, 'The expected installation date is not set for this order.'];
+            case 'feedback_link':
             case 'google_review_link':
                 $url = trim((string) config('cns.whatsapp.google_review_url'));
 
                 return $url !== '' ? [$url, null] : [null, 'The Google review link is not configured yet (set CNS_GOOGLE_REVIEW_URL on the server).'];
-            case 'amount':
             case 'outstanding':
             case 'outstanding_amount':
-                return [self::rupees($order->outstanding()), null];
+                return $money($order->outstanding());
             case 'invoice_amount':
-                return [self::rupees($order->invoiceAmount()), null];
+                return $money($order->invoiceAmount());
             case 'received_amount':
-                return [self::rupees($order->receivedAmount()), null];
+            case 'retained_amount': // net amount retained (payments − refunds)
+                return $money($order->receivedAmount());
             case 'payments_amount': // all payments, before refunds
-                return [self::rupees($order->paymentsAmount()), null];
+                return $money($order->paymentsAmount());
             case 'refunded_amount':
-                return [self::rupees($order->refundedAmount()), null];
+                return $money($order->refundedAmount());
         }
 
         return [null, "Unknown placeholder {{$field}} in the message template."];
@@ -366,6 +370,10 @@ final class OrderManagement
         $out = [];
         foreach (self::allStatuses() as $key => $s) {
             $value = $statuses[$key] ?? null;
+            // A selection with a configured replacement is stored as the replacement (config 'replace').
+            if (is_string($value) && isset($s['replace'][$value])) {
+                $value = $s['replace'][$value];
+            }
             $valid = in_array($value, self::allowedValues($s), true);
             if ($s['enabled'] ?? true) {
                 $out[$key] = $valid ? $value : $s['default'];

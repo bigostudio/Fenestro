@@ -50,7 +50,7 @@ class LeadWorkflowTest extends TestCase
 
     private function newLead(array $extra = []): array
     {
-        return $this->api('POST', '', $extra + ['client_name' => 'Meera Nair', 'client_phone' => '9123400031', 'type' => 'B2C', 'referral_partner_id' => $this->partner->id])
+        return $this->api('POST', '', $extra + ['client_name' => 'Meera Nair', 'project_name' => 'Lakeview Villa', 'client_phone' => '9123400031', 'type' => 'B2C', 'referral_partner_id' => $this->partner->id])
             ->assertCreated()->json('data');
     }
 
@@ -377,10 +377,15 @@ class LeadWorkflowTest extends TestCase
         $partnerOnly = $wa(true, false)->assertOk()->json();
         $this->assertSame(['partner'], array_column($partnerOnly['recipients'], 'kind'));
         $this->assertSame('919123400021', $partnerOnly['recipients'][0]['wa_number']);   // the partner's number, not the lead's
-        $this->assertStringContainsString('Status: Scheduled for Measurement', $partnerOnly['recipients'][0]['text']);
-        $this->assertStringContainsString('12 Nov 2026 at 10:30 AM', $partnerOnly['recipients'][0]['text']);
+        // The partner gets the partner version of the status message (Fenestro_Lead_Messages.pdf: MSRMT-SCH → Meeting / Measurement Scheduled).
+        $this->assertStringStartsWith('Dear '.$this->partner->name.",\n\nThis is to confirm that a meeting is scheduled with Meera Nair for the following date and time", $partnerOnly['recipients'][0]['text']);
+        $this->assertStringContainsString("\n\nDate: 12 Nov 2026\nTime: 10:30 AM\n\nWe will keep you informed.", $partnerOnly['recipients'][0]['text']);
+        $this->assertSame('Meeting / Measurement Scheduled', $partnerOnly['recipients'][0]['label']);
 
         $customerOnly = $wa(false, true)->assertOk()->json();
+        // MSRMT-SCH → "Meeting / Measurement Scheduled" with the appointment's date and time.
+        $this->assertSame('Meeting / Measurement Scheduled', $customerOnly['recipients'][0]['label']);
+        $this->assertStringContainsString("for your upcoming project.\n\nDate: 12 Nov 2026\nTime: 10:30 AM\n\nWe look forward to meeting you.", $customerOnly['recipients'][0]['text']);
         $this->assertSame([['customer', '919123400031']], array_map(fn ($r) => [$r['kind'], $r['wa_number']], $customerOnly['recipients']));
 
         $both = $wa(true, true)->assertOk()->assertJsonPath('mode', 'draft')->json();
@@ -490,4 +495,58 @@ class LeadWorkflowTest extends TestCase
         $this->setStatus(['id' => $lead->id], 'MSRMT-ABRT-PV');
         $this->withToken($token)->getJson('/api/leads')->assertJsonPath('data.0.partner_status', 'Closed');
     }
+
+    public function test_each_lead_status_opens_its_approved_customer_message(): void
+    {
+        $lead = $this->newLead();
+        $expected = [
+            'LEAD-RCVD' => 'Enquiry Received', 'ATT-1-NP' => 'Attempt 1 - Customer Not Reachable', 'ATT-1-CALL-LATER' => 'Attempt 1 - Call Back Requested',
+            'ATT-2-NP' => 'Attempt 2 - Customer Not Reachable', 'ATT-2-CALL-LATER' => 'Attempt 2 - Call Back Requested',
+            'ATT-3-NP' => 'Attempt 3 - Customer Not Reachable', 'MSRMT-SCH' => 'Meeting / Measurement Scheduled', 'MSRMT-INC' => 'Measurement Incomplete',
+            'MSRMT-DLY-RESCLD-ID' => 'Measurement Rescheduled - Prestige Ventures', 'MSRMT-DLY-RESCLD-CD' => 'Measurement Rescheduled - Customer Request',
+            'MSRMT-FULL' => 'Measurement Completed', 'QUOTE-SHARED' => 'Quotation Shared', 'MSRMT-ABRT-PV' => 'Project Closed - Prestige Ventures',
+            'MSRMT-ABRT-CL' => 'Project Closed - Customer / Unable to Reach', 'LEAD-WON' => 'Lead Won', 'LEAD-LOST' => 'Project Closed - Customer / Unable to Reach',
+            'ATT-3-CALL-LATER' => 'Attempt 3 - Call Back Requested',
+        ];
+        foreach ($expected as $code => $label) {
+            [$cat, $key] = \App\Support\LeadWorkflow::CUSTOMER_MESSAGES[$code];
+            $l = Lead::find($lead['id']);
+            // Set the status directly (the workflow's own transitions are tested elsewhere); scheduled ones get a date.
+            $l->forceFill(['status_code' => $code, 'scheduled_at' => \Carbon\CarbonImmutable::parse('2026-11-20 05:00:00', 'UTC'), 'lifecycle' => 'active'])->save();
+            // Call Back Requested: the call-back date is entered in the dialog (here the same day as the other dates).
+            $r = $this->api('POST', '/'.$lead['id'].'/whatsapp', ['to_partner' => false, 'to_customer' => true, 'callback_date' => '2026-11-20'])->assertOk()->json('recipients.0');
+            $this->assertSame($label, $r['label'], $code);
+            $want = strtr(config("whatsapp_messages.$cat.$key.text"), ['{customer_name}' => 'Meera Nair', '{project_name}' => 'Lakeview Villa', '{date}' => '20 Nov 2026', '{time}' => '10:30 AM']);
+            $this->assertSame($want, $r['text'], $code);
+            $this->assertStringNotContainsString('{', $r['text'], $code);
+        }
+        Http::assertNothingSent();
+    }
+
+    public function test_a_lead_message_is_never_prepared_with_a_missing_project_name_or_date(): void
+    {
+        $lead = $this->newLead(['project_name' => '']);
+        $this->assertNull(Lead::find($lead['id'])->project_name);
+        // Enquiry / Referral Received (PDF) have no {project_name}; they are prepared without one.
+        $this->api('POST', '/'.$lead['id'].'/whatsapp', ['to_partner' => true, 'to_customer' => true])->assertOk();
+        // Quotation Shared uses {project_name} in both versions.
+        Lead::whereKey($lead['id'])->update(['status_code' => 'QUOTE-SHARED']);
+        $this->api('POST', '/'.$lead['id'].'/whatsapp', ['to_partner' => false, 'to_customer' => true])
+            ->assertStatus(422)->assertJsonPath('message', fn ($m) => str_contains($m, 'project name') && str_contains($m, 'nothing was prepared'));
+        $this->api('POST', '/'.$lead['id'].'/whatsapp', ['to_partner' => true, 'to_customer' => false])->assertStatus(422);
+
+        // Added on the lead → the draft is prepared.
+        $fresh = $this->api('GET', '/'.$lead['id'])->json('data');
+        $this->api('PUT', '/'.$lead['id'], ['project_name' => '  Lakeview   Villa ', 'status_code' => $fresh['status_code'], 'version' => $fresh['version']])->assertOk();
+        $this->assertSame('Lakeview Villa', Lead::find($lead['id'])->project_name);
+        $this->api('POST', '/'.$lead['id'].'/whatsapp', ['to_partner' => false, 'to_customer' => true])->assertOk();
+
+        // A scheduled status without its appointment never produces "scheduled for:" with no date.
+        Lead::whereKey($lead['id'])->update(['status_code' => 'MSRMT-SCH', 'scheduled_at' => null]);
+        $this->api('POST', '/'.$lead['id'].'/whatsapp', ['to_partner' => false, 'to_customer' => true])
+            ->assertStatus(422)->assertJsonPath('message', fn ($m) => str_contains($m, 'measurement date and time'));
+        $this->assertSame(2, Lead::find($lead['id'])->events()->where('event', 'whatsapp_draft')->count());
+        Http::assertNothingSent();
+    }
+
 }

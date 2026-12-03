@@ -175,39 +175,48 @@ class OperationsDisplayTest extends TestCase
         $this->seedRecords();
         $tv = $this->display()->assertOk()->json('data');
         $cns = $this->cns();
-        $ids = fn (array $rows, string $k = 'id') => array_column($rows, $k);
 
-        $this->assertSame(['PV-2611-001', 'PV-2611-002'], collect($ids($tv['readiness']['red']))->sort()->values()->all());
-        $this->assertSame(['PV-2611-003'], $ids($tv['readiness']['orange']));
-        $this->assertSame($ids($cns['readiness']['red']), $ids($tv['readiness']['red']));
-        $this->assertSame($ids($cns['readiness']['orange']), $ids($tv['readiness']['orange']));
-        $red = collect($tv['readiness']['red'])->keyBy('id');
-        $this->assertNull($red['PV-2611-001']['overdue_since']);                              // never shared
-        $this->assertStringStartsWith('2026-11-08', (string) $red['PV-2611-002']['overdue_since']); // 6 days ago + 4-day period
-        $this->assertCount(2, $tv['readiness']['orange'][0]['pending']);
-        $this->assertSame($cns['readiness']['orange'][0]['pending'], $tv['readiness']['orange'][0]['pending']);
+        // Slide 1: every active project as a row; its colour is the CNS Dashboard's classification.
+        $rows = collect($tv['readiness']['rows'])->keyBy('id');
+        $this->assertSame(['PV-2611-001' => 'red', 'PV-2611-002' => 'red', 'PV-2611-003' => 'orange', 'PV-2611-004' => 'green'], $rows->map->tone->sortKeys()->all());
+        $this->assertEqualsCanonicalizing(array_column($cns['readiness']['red'], 'id'), $rows->where('tone', 'red')->keys()->all());
+        $this->assertEqualsCanonicalizing(array_column($cns['readiness']['orange'], 'id'), $rows->where('tone', 'orange')->keys()->all());
+        $this->assertSame([2, 1, 1, 4], [$tv['readiness']['red_count'], $tv['readiness']['orange_count'], $tv['readiness']['green_count'], $tv['readiness']['total']]);
+        $this->assertSame(['red', 'red', 'orange', 'green'], array_column($tv['readiness']['rows'], 'tone')); // red first
+        // Status headings once (the CNS columns), each project's values in the same columns.
+        $this->assertSame(['comm', 'profile', 'sizeqc', 'glass', 'prodHardware', 'installHardware', 'docs', 'exceptions'], array_column($tv['readiness']['columns'], 'key'));
+        $this->assertSame('PROJ STATUS COMM', $tv['readiness']['columns'][0]['label']);
+        $p3 = $rows['PV-2611-003']['cells'];
+        $this->assertSame([true, false, false, true], [$p3['comm']['done'], $p3['profile']['done'], $p3['docs']['done'], $p3['glass']['done']]); // fresh comm green; pending red
+        $this->assertSame(['YET TO ORDER', 'YET TO SHARE'], [$p3['profile']['value'], $p3['docs']['value']]);
+        $this->assertFalse($rows['PV-2611-002']['cells']['comm']['done']);   // 4 days passed → red
+        $this->assertSame('YET TO SHARE', $rows['PV-2611-001']['cells']['comm']['value']);
+        // Stock alert: A1 is at −3 and used by PV-2611-003.
+        $this->assertEquals([['code' => 'A1', 'current_stock' => -3]], $rows['PV-2611-003']['stock_alerts']);
+        $this->assertSame([], $rows['PV-2611-004']['stock_alerts']);
 
-        // Action Hub: the five existing types, Delayed = red, Get Ready = orange.
-        $this->assertSame(['Snag', 'Service', 'Task', 'Installation', 'Other'], array_column($tv['action_hub']['rows'], 'key'));
-        $hub = collect($tv['action_hub']['rows'])->keyBy('key');
-        $this->assertSame(['Delayed'], array_column($hub['Snag']['red'], 'status'));
-        $this->assertSame(['Get Ready'], array_column($hub['Installation']['orange'], 'status'));
-        $this->assertSame('2026-11-09T15:00', substr($hub['Snag']['red'][0]['due'], 0, 16));
-        $this->assertSame([1, 1], [$tv['action_hub']['red_count'], $tv['action_hub']['orange_count']]);
+        // Slide 2: every open action; Delayed = red, Get Ready = orange, On Track = green; KPIs per existing type.
+        $this->assertSame(['Snag', 'Service', 'Task', 'Installation', 'Other'], array_column($tv['action_hub']['types'], 'key'));
+        $items = collect($tv['action_hub']['items']);
+        $this->assertSame([['Snag', 'Delayed', 'red'], ['Installation', 'Get Ready', 'orange'], ['Task', 'On Track', 'green']],
+            $items->map(fn ($i) => [$i['type_key'], $i['status'], $i['tone']])->all());
+        $this->assertSame(['09 Nov 2026', '03:00 PM', 'Arif', 'Snag Delayed', 'PROJ'], [$items[0]['date'], $items[0]['time'], $items[0]['assigned_to'], $items[0]['activity'], $items[0]['project']]);
+        $this->assertMatchesRegularExpression('/^\+91 \d{2}••••••\d{2}$/', $items[0]['phone']);   // partly masked on the public screen
+        $kpi = collect($tv['action_hub']['types'])->keyBy('key');
+        $this->assertSame([1, 0, 0], [$kpi['Snag']['red_count'], $kpi['Snag']['orange_count'], $kpi['Snag']['green_count']]);
+        $this->assertSame([0, 0, 1], [$kpi['Task']['red_count'], $kpi['Task']['orange_count'], $kpi['Task']['green_count']]);
+        $this->assertSame([1, 1, 1], [$tv['action_hub']['red_count'], $tv['action_hub']['orange_count'], $tv['action_hub']['green_count']]);
         $this->assertSame([$cns['action_hub']['red_count'], $cns['action_hub']['orange_count']], [$tv['action_hub']['red_count'], $tv['action_hub']['orange_count']]);
 
-        // Inventory: zero / negative profiles (A1 short, B2 zero), with required quantity and the project using it.
-        $inv = collect($tv['inventory']['rows'])->keyBy('code');
-        $this->assertSame(['A1', 'B2'], $inv->keys()->sort()->values()->all());
-        $this->assertEquals([-3, 5, true], [$inv['A1']['current_stock'], $inv['A1']['required'], $inv['A1']['shortage']]);
-        $this->assertSame(['PV-2611-003', 'CUSTOMER PV-2611-003'], [$inv['A1']['projects'][0]['code'], $inv['A1']['projects'][0]['customer']]);
-        $this->assertEquals([0, 0, false, []], [$inv['B2']['current_stock'], $inv['B2']['required'], $inv['B2']['shortage'], $inv['B2']['projects']]);
-        $this->assertSame([$cns['inventory']['red_count'], $cns['inventory']['shortage_count']], [$tv['inventory']['zero_count'], $tv['inventory']['shortage_count']]);
-
-        // Leads: Fenestro Leads rule.
-        $this->assertSame(['Lead Person'], array_column($tv['leads']['red'], 'customer'));
-        $this->assertSame(['Soon Person'], array_column($tv['leads']['orange'], 'customer'));
-        $this->assertSame($ids($cns['leads']['red']), $ids($tv['leads']['red']));
+        // Slide 3: PV-2611-003 needs 5 of A1 (stock 2 → current −3: shortage 3); B2 at zero with no requirement; C3 not listed.
+        $this->assertEquals([['id' => 'PV-2611-003', 'customer' => 'CUSTOMER PV-2611-003', 'project' => 'PROJECT PV-2611-003', 'items' => [['code' => 'A1', 'item' => 'Frame', 'unit' => 'NOS', 'qty' => 5.0, 'status' => 'shortage']]]],
+            $tv['inventory']['projects']);
+        $stock = collect($tv['inventory']['stock'])->keyBy('code');
+        $this->assertSame(['A1', 'B2'], $stock->keys()->all());
+        $this->assertEquals([-3, 5, 2, 3, 'shortage'], [$stock['A1']['current_stock'], $stock['A1']['required'], $stock['A1']['available'], $stock['A1']['shortage'], $stock['A1']['status']]);
+        $this->assertEquals([0, 0, 0, 0, 'zero', []], [$stock['B2']['current_stock'], $stock['B2']['required'], $stock['B2']['available'], $stock['B2']['shortage'], $stock['B2']['status'], $stock['B2']['projects']]);
+        $this->assertSame([1, 1, 2], [$tv['inventory']['shortage_count'], $tv['inventory']['zero_count'], $tv['inventory']['material_count']]);
+        $this->assertArrayNotHasKey('leads', $tv); // the Opportunity Progress Monitor is no longer on the TV
     }
 
     public function test_no_money_contact_details_or_admin_names_are_sent(): void
@@ -215,9 +224,13 @@ class OperationsDisplayTest extends TestCase
         $this->seedRecords();
         $res = $this->display()->assertOk();
         $data = $res->json('data');
-        $this->assertSame(['generated_at', 'readiness', 'action_hub', 'inventory', 'leads'], array_keys($data));
-        $body = $res->getContent();
-        foreach (['9876500001', '9876543210', '9123400031', '@example.test', 'Admin Person', 'outstanding', 'invoice', 'receivables', 'unit_cost', '"phone"', '"email"', 'updated_by'] as $secret) {
+        $this->assertSame(['generated_at', 'readiness', 'action_hub', 'inventory'], array_keys($data));
+        $body = json_encode($data, JSON_UNESCAPED_UNICODE);
+        $phones = Action::pluck('phone')->merge(Order::pluck('phone'))->merge(User::pluck('phone'))->filter()->unique();
+        foreach ($phones as $phone) {
+            $this->assertStringNotContainsString($phone, $body, 'a full phone number is on the TV');
+        }
+        foreach (['@example.test', 'Admin Person', 'outstanding', 'invoice', 'receivables', 'unit_cost', '"email"', 'updated_by', 'Lead Person'] as $secret) {
             $this->assertStringNotContainsString($secret, $body, "TV response contains {$secret}");
         }
     }
@@ -242,4 +255,35 @@ class OperationsDisplayTest extends TestCase
         $this->signIn('guess-key-11')->assertStatus(429);
         $this->signIn($this->key)->assertStatus(429); // the limit applies per IP whatever the key
     }
+
+    public function test_inventory_requirements_reconcile_with_the_inventory_module_without_double_counting(): void
+    {
+        $base = ['confirmed' => '2026-10-01', 'sft' => 100, 'rate' => 100, 'tax' => 18, 'written_off' => 'No', 'last_comm_change' => now()->subDay()];
+        $mk = fn (string $code, string $comm) => Order::create($base + ['code' => $code, 'customer' => "C {$code}", 'project' => "P {$code}", 'statuses' => OrderManagement::normaliseStatuses(['comm' => $comm])]);
+        $mk('PV-2611-011', 'QSHARE');
+        $mk('PV-2611-012', 'ADV RCVD');
+        $mk('PV-2611-013', 'PROJECT COMPLETED'); // completed: its usage is consumed stock, not a requirement
+        $shared = InventoryProfile::create(['code' => 'S1', 'item' => 'Shared sash', 'unit' => 'LEN', 'base_stock' => 10, 'stock' => 10, 'unit_cost' => 1]);
+        foreach (['PV-2611-011' => 4, 'PV-2611-012' => 5, 'PV-2611-013' => 3] as $code => $qty) {
+            $shared->usages()->create(['usage_key' => $code, 'qty' => $qty]);
+        }
+        $exact = InventoryProfile::create(['code' => 'E1', 'item' => 'Exact bead', 'unit' => 'LEN', 'base_stock' => 6, 'stock' => 6, 'unit_cost' => 1]);
+        $exact->usages()->create(['usage_key' => 'PV-2611-011', 'qty' => 6]);
+        InventoryProfile::create(['code' => 'K1', 'item' => 'Spare stock', 'unit' => 'LEN', 'base_stock' => 50, 'stock' => 50, 'unit_cost' => 1]);
+
+        $inv = $this->display()->assertOk()->json('data.inventory');
+        $stock = collect($inv['stock'])->keyBy('code');
+        // S1: current = 10 − (4 + 5 + 3) = −2 (Inventory module); required by the ACTIVE projects = 9 (each project once).
+        $s1 = InventoryProfile::with('usages')->where('code', 'S1')->first();
+        $this->assertEquals($s1->currentStock(), $stock['S1']['current_stock']);
+        $this->assertEquals([-2, 9, 7, 2, 'shortage'], [$stock['S1']['current_stock'], $stock['S1']['required'], $stock['S1']['available'], $stock['S1']['shortage'], $stock['S1']['status']]);
+        $this->assertEquals([['id' => 'PV-2611-011', 'customer' => 'C PV-2611-011', 'qty' => 4], ['id' => 'PV-2611-012', 'customer' => 'C PV-2611-012', 'qty' => 5]], $stock['S1']['projects']);
+        // E1: exactly enough — zero left, no shortage.
+        $this->assertEquals([0, 6, 6, 0, 'zero'], [$stock['E1']['current_stock'], $stock['E1']['required'], $stock['E1']['available'], $stock['E1']['shortage'], $stock['E1']['status']]);
+        $this->assertArrayNotHasKey('K1', $stock->all()); // in stock and not required: not a requirement
+        $projects = collect($inv['projects'])->keyBy('id');
+        $this->assertSame(['PV-2611-011', 'PV-2611-012'], $projects->keys()->all()); // the completed project is not listed
+        $this->assertEquals([['S1', 4], ['E1', 6]], collect($projects['PV-2611-011']['items'])->sortBy('code')->map(fn ($i) => [$i['code'], $i['qty']])->sortByDesc(0)->values()->all());
+    }
+
 }

@@ -19,6 +19,9 @@
 | No government holidays are assumed: add the official list for `location`.
 */
 
+// Approved WhatsApp messages (COMMUNICATION.docx) — their wording lives only in whatsapp_messages.php.
+$wa = require __DIR__.'/whatsapp_messages.php';
+
 return [
     // Business location the holiday list applies to (shown with the calendar).
     // Prestige Ventures' registered address is Channapatna, Karnataka.
@@ -45,11 +48,17 @@ return [
     'action_labels' => [
         'Installation' => 'Scheduled Installation',
     ],
-    // "Assigned To": exactly these seven names (spelling, capitals and order requested 2026-11-01).
-    // Only these are accepted when an action is created or saved, and only these are offered in the
-    // dropdowns and the filter. An action still saved with another name must be given one of these
-    // on its next Submit.
+    // "Assigned To": the seven names requested 2026-11-01 (spelling, capitals and order). Since
+    // 2026-11-18 the list lives in the action_hub_assignees table (Action Hub → Team contacts: name +
+    // contact number, admins can add people and update numbers); this list only seeded it and is the
+    // fallback if that table is empty. Only listed names are accepted when an action is saved and offered
+    // in the dropdowns and the filter. An action still saved with another name must be given one of
+    // them on its next Submit.
     'assignees' => ['Ashu', 'Aamir', 'Arif', 'Faisal', 'FMW', 'Hadi', 'Akram'],
+
+    // Snag and Service actions whose "Service Scheduled" / "Rescheduled" messages carry the assigned
+    // person's name and contact number (templates.*.with_assignee). Stored action values.
+    'assignee_contact_actions' => ['Snag', 'Service'],
 
     // Service tickets + WhatsApp messages (requested 2026-11-01). Only these stored action
     // values get a ticket, once, when the action is saved (App\Support\ActionHubWhatsapp).
@@ -86,56 +95,67 @@ return [
         // 'general' is for Task and Other (no ticket).
         'templates' => [
             'request_received' => [
-                'label' => 'Request Received',
-                'text' => "Dear {customer_name},\n\nWe have received your {service_type} service request. Our team will keep you updated on the next steps.\n\nTicket #: {ticket_no}\n\nRegards,\nPrestige Ventures - Admin",
+                'label' => $wa['action_hub']['request_received']['label'],
+                'text' => $wa['action_hub']['request_received']['text'],
                 'params' => ['customer_name', 'service_type', 'ticket_no'],
                 'meta' => env('WHATSAPP_AH_TEMPLATE_REQUEST_RECEIVED', env('WHATSAPP_ACTION_HUB_TEMPLATE')),
             ],
             'scheduled' => [
-                'label' => 'Service Scheduled',
-                'text' => "Dear {customer_name},\n\nYour {service_type} service has been scheduled for {date} at {time}.\n\nWe look forward to assisting you.\n\nTicket #: {ticket_no}\n\nRegards,\nPrestige Ventures - Admin",
+                'label' => $wa['action_hub']['scheduled']['label'],
+                'text' => $wa['action_hub']['scheduled']['text'],
                 'params' => ['customer_name', 'service_type', 'date', 'time', 'ticket_no'],
                 'meta' => env('WHATSAPP_AH_TEMPLATE_SCHEDULED'),
+                // Snag / Service: the same message with the assigned person's name and saved number.
+                'with_assignee' => [
+                    'text' => $wa['action_hub']['scheduled_with_assignee']['text'],
+                    'params' => ['customer_name', 'service_name', 'date', 'time', 'ticket_no', 'assigned_person', 'assigned_phone'],
+                    'meta' => env('WHATSAPP_AH_TEMPLATE_SCHEDULED_ASSIGNEE'),
+                ],
             ],
             'approaching' => [
-                'label' => 'Service Date Approaching – Confirmation',
-                'text' => "Dear {customer_name},\n\nYour scheduled {service_type} service is approaching. Our team is ready to attend to it on {date} at {time}.\n\nTicket #: {ticket_no}\n\nIn case of any changes, please inform us immediately through WhatsApp at 6360474741.\n\nRegards,\nPrestige Ventures - Admin",
+                'label' => $wa['action_hub']['approaching']['label'],
+                'text' => $wa['action_hub']['approaching']['text'],
                 'params' => ['customer_name', 'service_type', 'date', 'time', 'ticket_no'],
                 'meta' => env('WHATSAPP_AH_TEMPLATE_APPROACHING'),
             ],
             'completed' => [
-                'label' => 'Service Completed & Handover Done',
-                'text' => "Dear {customer_name},\n\nThe {service_type} service has been completed and handed over.\n\nTicket #: {ticket_no}\n\nThank you for the opportunity. We request you to share your valuable feedback here: {feedback_link}\n\nRegards,\nPrestige Ventures - Admin",
+                'label' => $wa['action_hub']['completed']['label'],
+                'text' => $wa['action_hub']['completed']['text'],
                 'params' => ['customer_name', 'service_type', 'ticket_no', 'feedback_link'],
                 'meta' => env('WHATSAPP_AH_TEMPLATE_COMPLETED'),
             ],
             'delayed_internal' => [
-                'label' => 'Service Delayed – Revised Date to Be Communicated',
-                'text' => "Dear {customer_name},\n\nDue to unforeseen internal constraints, your {service_type} service has been delayed.\n\nThe revised date and time will be communicated shortly. We regret the inconvenience.\n\nTicket #: {ticket_no}\n\nRegards,\nPrestige Ventures - Admin",
+                'label' => $wa['action_hub']['delayed_internal']['label'],
+                'text' => $wa['action_hub']['delayed_internal']['text'],
                 'params' => ['customer_name', 'service_type', 'ticket_no'],
                 'meta' => env('WHATSAPP_AH_TEMPLATE_DELAYED'),
             ],
             'rescheduled_customer' => [
-                'label' => 'Rescheduled at Customer’s Request – Revised Date Confirmed',
-                'text' => "Dear {customer_name},\n\nAs requested, your {service_type} service has been rescheduled to {date} at {time}.\n\nTicket #: {ticket_no}\n\nRegards,\nPrestige Ventures - Admin",
+                'label' => $wa['action_hub']['rescheduled_customer']['label'],
+                'text' => $wa['action_hub']['rescheduled_customer']['text'],
                 'params' => ['customer_name', 'service_type', 'date', 'time', 'ticket_no'],
                 'meta' => env('WHATSAPP_AH_TEMPLATE_RESCHEDULED'),
+                'with_assignee' => [
+                    'text' => $wa['action_hub']['rescheduled_customer_with_assignee']['text'],
+                    'params' => ['customer_name', 'service_name', 'date', 'time', 'ticket_no', 'assigned_person', 'assigned_phone'],
+                    'meta' => env('WHATSAPP_AH_TEMPLATE_RESCHEDULED_ASSIGNEE'),
+                ],
             ],
             'postponed_customer' => [
-                'label' => 'Postponed at Customer’s Request – Date to Follow',
-                'text' => "Dear {customer_name},\n\nAs requested, your {service_type} service has been postponed.\n\nThe revised date and time will be communicated shortly.\n\nTicket #: {ticket_no}\n\nRegards,\nPrestige Ventures - Admin",
+                'label' => $wa['action_hub']['postponed_customer']['label'],
+                'text' => $wa['action_hub']['postponed_customer']['text'],
                 'params' => ['customer_name', 'service_type', 'ticket_no'],
                 'meta' => env('WHATSAPP_AH_TEMPLATE_POSTPONED'),
             ],
             'cancelled_customer' => [
-                'label' => 'Cancelled at Customer’s Request',
-                'text' => "Dear {customer_name},\n\nAs requested, your {service_type} service has been permanently cancelled.\n\nShould you require our assistance in the future, please call or WhatsApp us at 6360474741.\n\nTicket #: {ticket_no}\n\nRegards,\nPrestige Ventures - Admin",
+                'label' => $wa['action_hub']['cancelled_customer']['label'],
+                'text' => $wa['action_hub']['cancelled_customer']['text'],
                 'params' => ['customer_name', 'service_type', 'ticket_no'],
                 'meta' => env('WHATSAPP_AH_TEMPLATE_CANCELLED_CUSTOMER'),
             ],
             'cancelled_internal' => [
-                'label' => 'Cancelled – Internal Decision',
-                'text' => "Dear {customer_name},\n\nAs communicated separately, your {service_type} service has been permanently cancelled.\n\nShould you require our assistance in the future, please call or WhatsApp us at 6360474741.\n\nTicket #: {ticket_no}\n\nRegards,\nPrestige Ventures - Admin",
+                'label' => $wa['action_hub']['cancelled_internal']['label'],
+                'text' => $wa['action_hub']['cancelled_internal']['text'],
                 'params' => ['customer_name', 'service_type', 'ticket_no'],
                 'meta' => env('WHATSAPP_AH_TEMPLATE_CANCELLED_INTERNAL'),
             ],

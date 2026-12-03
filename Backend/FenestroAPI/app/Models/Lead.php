@@ -17,6 +17,7 @@ class Lead extends Model
     protected $fillable = [
         'referral_partner_id',
         'client_name',
+        'project_name',
         'client_phone',
         'type',
         'notes',

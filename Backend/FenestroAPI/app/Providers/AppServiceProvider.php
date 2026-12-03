@@ -3,6 +3,7 @@
 namespace App\Providers;
 
 use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Foundation\Console\ServeCommand;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
@@ -14,7 +15,18 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        // Local development with `php artisan serve` (2026-11-19): the serve command starts PHP's built-in server
+        // with only a few environment variables. Without TEMP / TMP (and USERPROFILE) PHP on Windows falls back to
+        // the Windows folder for temporary files, cannot write there, and every file upload (employee photos) fails
+        // with "File upload error - unable to create a temporary file" printed before the response — the browser
+        // then sees no usable answer. Passing the temp-folder variables through fixes uploads; nothing else changes.
+        if ($this->app->runningInConsole()) {
+            foreach (['TEMP', 'TMP', 'TMPDIR', 'USERPROFILE'] as $var) {
+                if (! in_array($var, ServeCommand::$passthroughVariables, true)) {
+                    ServeCommand::$passthroughVariables[] = $var;
+                }
+            }
+        }
     }
 
     /**

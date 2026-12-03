@@ -51,6 +51,7 @@ class WhatsAppService
             return ['accepted' => false, 'message_id' => null, 'error' => 'WhatsApp sending is switched off on this server (WHATSAPP_SENDING_ENABLED).'];
         }
         $to = $this->formatPhone($to);
+        $masked = self::mask($to); // logs never carry the full number
         $base = "{$this->apiBase}/{$this->apiVersion}/{$this->phoneNumberId}";
 
         try {
@@ -59,7 +60,7 @@ class WhatsAppService
                 ->post("$base/media", ['messaging_product' => 'whatsapp', 'type' => 'application/pdf']);
             $mediaId = $upload->json('id');
             if (! $upload->successful() || ! $mediaId) {
-                return $this->failure('PDF upload', $to, $upload);
+                return $this->failure('PDF upload', $masked, $upload);
             }
 
             $payload = ['messaging_product' => 'whatsapp', 'recipient_type' => 'individual', 'to' => $to];
@@ -79,14 +80,14 @@ class WhatsAppService
             $sent = Http::withToken($this->token)->post("$base/messages", $payload);
             $messageId = $sent->json('messages.0.id');
             if (! $sent->successful() || ! $messageId) {
-                return $this->failure('document message', $to, $sent);
+                return $this->failure('document message', $masked, $sent);
             }
 
-            Log::channel('stack')->info('WhatsApp document accepted', ['to' => $to, 'filename' => $filename, 'message_id' => $messageId, 'template' => $templateName]);
+            Log::channel('stack')->info('WhatsApp document accepted', ['to' => $masked, 'filename' => $filename, 'message_id' => $messageId, 'template' => $templateName]);
 
             return ['accepted' => true, 'message_id' => $messageId, 'error' => null];
         } catch (\Throwable $e) {
-            Log::error('WhatsApp document send failed', ['to' => $to, 'filename' => $filename, 'error' => $e->getMessage()]);
+            Log::error('WhatsApp document send failed', ['to' => $masked, 'filename' => $filename, 'error' => $e->getMessage()]);
 
             return ['accepted' => false, 'message_id' => null, 'error' => 'Could not reach the WhatsApp Cloud API: '.$e->getMessage()];
         }
@@ -197,11 +198,12 @@ class WhatsAppService
         return strlen($d) > 6 ? substr($d, 0, 4).str_repeat('*', strlen($d) - 6).substr($d, -2) : str_repeat('*', strlen($d));
     }
 
-    private function failure(string $step, string $to, \Illuminate\Http\Client\Response $response): array
+    /** $maskedTo: the recipient already masked with self::mask() — never the full number. */
+    private function failure(string $step, string $maskedTo, \Illuminate\Http\Client\Response $response): array
     {
         $error = $response->json('error.message') ?? ('HTTP '.$response->status());
         $code = $response->json('error.code');
-        Log::warning('WhatsApp '.$step.' rejected', ['to' => $to, 'status' => $response->status(), 'error' => $error, 'code' => $code]);
+        Log::warning('WhatsApp '.$step.' rejected', ['to' => $maskedTo, 'status' => $response->status(), 'error' => $error, 'code' => $code]);
 
         return ['accepted' => false, 'message_id' => null, 'error' => "WhatsApp rejected the $step: $error".($code ? " (code $code)" : '')];
     }
@@ -306,18 +308,20 @@ class WhatsAppService
             $response = Http::withToken($this->token)
                 ->post($this->baseUrl, $payload);
 
+            // Masked number and outcome only: the Cloud API response echoes the recipient (contacts.input / wa_id).
             Log::channel('stack')->info('WhatsApp send', [
-                'template' => $templateName,
-                'to'       => $payload['to'],
-                'status'   => $response->status(),
-                'response' => $response->json(),
+                'template'   => $templateName,
+                'to'         => self::mask((string) $payload['to']),
+                'status'     => $response->status(),
+                'message_id' => $response->json('messages.0.id'),
+                'error'      => $response->json('error.message'),
             ]);
 
             return $response->successful();
         } catch (\Throwable $e) {
             Log::error('WhatsApp send failed', [
                 'template' => $templateName,
-                'to'       => $payload['to'],
+                'to'       => self::mask((string) $payload['to']),
                 'error'    => $e->getMessage(),
             ]);
 

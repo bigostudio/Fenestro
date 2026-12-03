@@ -73,11 +73,12 @@ class WhatsappStatementApiTest extends TestCase
 
         $res = $this->withToken($this->token)->postJson('/api/admin/order-management/receivables/reminders', ['ids' => ['PV-2610-001', 'PV-2610-002']])->assertOk();
         $r = collect($res->json('reminders'))->keyBy('id');
-        $this->assertSame("Dear NEHA KULKARNI,\n\nGreetings!\n\nThis is a gentle reminder to kindly clear the pending balance amount of ₹88,000 at the earliest.\n\nThank you for your continued support and cooperation.\n\nThanks,\nPrestige Ventures – Customer Support\n(A uPVC Windows & Doors Manufacturing Company)", $r['PV-2610-001']['text']);
+        $this->assertSame(strtr(config('whatsapp_messages.receivables.payment_reminder.text'), ['{customer_name}' => 'NEHA KULKARNI', '{outstanding_amount}' => '88,000', '{project_name}' => Order::where('code', 'PV-2610-001')->value('project')]), $r['PV-2610-001']['text']);
+        $this->assertStringContainsString("This is a gentle reminder that ₹88,000 is pending towards", $r['PV-2610-001']['text']);
         $this->assertSame('919876500001', $r['PV-2610-001']['phone']);
         $this->assertNull($r['PV-2610-001']['problem']);
         $this->assertStringContainsString('Dear ARJUN SHETTY,', $r['PV-2610-002']['text']);
-        $this->assertStringContainsString('amount of ₹50,000 at the earliest', $r['PV-2610-002']['text']);
+        $this->assertStringContainsString('reminder that ₹50,000 is pending towards', $r['PV-2610-002']['text']);
         $this->assertSame('919876500002', $r['PV-2610-002']['phone']);
         $this->assertEquals(50000, $r['PV-2610-002']['outstanding']);
         Http::assertNothingSent();
@@ -89,7 +90,7 @@ class WhatsappStatementApiTest extends TestCase
         $this->order('PV-2610-003', 'BAD NUMBER', '12345', [10000]);
         $this->order('PV-2610-004', 'PAID UP', '9876500004', [118000]);
         $this->order('PV-2610-099', '[DEMO] DEMO CUSTOMER', '9876500099', [10000]);
-        Order::where('code', 'PV-2610-099')->update(['code' => 'PV-DEMO-099']); // demo codes come from orders:demo, not the form
+        Order::where('code', 'PV-2610-099')->update(['code' => 'PV-DEMO-099']); // demo codes are never created by the form
 
         $r = collect($this->withToken($this->token)->postJson('/api/admin/order-management/receivables/reminders', ['ids' => ['PV-2610-003', 'PV-2610-004', 'PV-2610-404', 'PV-DEMO-099']])
             ->assertOk()->json('reminders'))->keyBy('id');
@@ -156,9 +157,9 @@ class WhatsappStatementApiTest extends TestCase
             return $d['to'] === '919876500002' && $d['type'] === 'document'
                 && $d['document']['id'] === 'MEDIA-1'
                 && $d['document']['filename'] === 'Statement_PV-2610-002_KARTHIK_REDDY.pdf'
-                && str_starts_with($d['document']['caption'], "Dear KARTHIK REDDY,\n\nGreetings from Prestige Ventures.")
-                && str_contains($d['document']['caption'], '(Project ID: PV-2610-002)')
-                && str_contains($d['document']['caption'], 'Outstanding Balance: ₹18,000')
+                && str_starts_with($d['document']['caption'], "Dear KARTHIK REDDY,\nPlease find the payment status for")
+                && str_contains($d['document']['caption'], 'Project ID: PV-2610-002')
+                && str_contains($d['document']['caption'], 'Balance Due: ₹18,000')
                 && ! str_contains($d['document']['caption'], 'Neha');
         });
     }
@@ -205,7 +206,7 @@ class WhatsappStatementApiTest extends TestCase
         Http::fake();
         $this->order('PV-2610-001', 'BAD PHONE', '12345', [10000]);
         $this->order('PV-2610-002', 'DEMO CUSTOMER', '9000000101', [10000]);
-        Order::where('code', 'PV-2610-002')->update(['code' => 'PV-DEMO-001']); // demo records are made by orders:demo, not the API
+        Order::where('code', 'PV-2610-002')->update(['code' => 'PV-DEMO-001']); // demo records are never created by the API
         $this->order('PV-2610-003', 'GOOD PHONE', '9876500003', [10000]);
 
         $this->assertStringContainsString('no valid 10-digit mobile number', $this->send('PV-2610-001')->assertStatus(422)->json('message'));
@@ -291,7 +292,7 @@ class WhatsappStatementApiTest extends TestCase
         $this->order('PV-2610-001', 'NEHA KULKARNI', '9876500001', [118000]);
         $this->send('PV-2610-001')->assertOk();
         Http::assertSent(fn (HttpRequest $r) => str_ends_with($r->url(), '/messages')
-            && str_contains($r->data()['document']['caption'], 'Outstanding Balance: ₹0') && str_contains($r->data()['document']['caption'], 'fully paid') && ! preg_match('/kindly (pay|arrange)/i', $r->data()['document']['caption']));
+            && str_contains($r->data()['document']['caption'], 'Balance Due: ₹0') && str_contains($r->data()['document']['caption'], 'fully paid') && ! preg_match('/kindly (pay|arrange)/i', $r->data()['document']['caption']));
     }
 
     public function test_aborted_projects_are_sent_with_closing_wording_that_asks_for_nothing(): void
@@ -316,8 +317,8 @@ class WhatsappStatementApiTest extends TestCase
             }
             $c = $r->data()['document']['caption'];
 
-            return str_contains($c, 'This project has been closed.') && str_contains($c, 'Net Amount Retained: ₹20,000') && str_contains($c, 'Total Refunded: ₹0') && str_contains($c, 'Balance After Abort: ₹0')
-                && ! str_contains($c, 'Outstanding Balance') && ! preg_match('/arrange|kindly pay|please pay/i', $c);
+            return str_contains($c, 'final payment status for the closed project') && str_contains($c, 'Net Amount Retained: ₹20,000') && str_contains($c, 'Amount Refunded: ₹0') && str_contains($c, 'Balance: ₹0')
+                && ! str_contains($c, 'Balance Due') && ! preg_match('/arrange|kindly pay|please pay/i', $c);
         });
     }
 

@@ -13,3 +13,5 @@
 /*.pdf
 .DS_Store
 Thumbs.db
+# Windows shortcuts to local programs (2026-12-03).
+*.lnk

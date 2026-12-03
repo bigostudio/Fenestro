@@ -129,6 +129,36 @@ class CnsWorkbookRulesTest extends TestCase
         $this->assertSame(1, Order::count());
     }
 
+    public function test_receivables_restore_puts_a_completed_project_with_money_due_back_on_the_active_board(): void
+    {
+        // A completed project with money due stays in Receivables (not archived).
+        $this->createOrder(['statuses' => $this->eight(['comm' => 'PROJECT COMPLETED', 'sizeqc' => 'YES'])])->assertCreated();
+        $rcv = fn () => collect($this->withToken($this->token)->getJson('/api/admin/order-management/receivables')->assertOk()->json('data'))->firstWhere('id', 'PV-2610-001');
+        $before = $rcv();
+        $this->assertTrue($before['completed']);
+        $this->assertFalse($before['archived']);
+
+        // Receivables → Restore: exactly what the page sends — the order as GET /data returns it, with the communication
+        // status back to its default and the completion date cleared (the same workflow as Archive → Restore).
+        $data = $this->withToken($this->token)->getJson('/api/admin/order-management/data')->assertOk()->json();
+        $order = collect($data['orders'])->firstWhere('id', 'PV-2610-001');
+        $def = collect($data['config']['statuses'])->firstWhere('key', 'comm')['def'];
+        $this->withToken($this->token)->putJson('/api/admin/order-management/orders/PV-2610-001',
+            ['statuses' => ['comm' => $def] + $order['statuses'], 'completedAt' => null] + $order)->assertOk()->assertJsonPath('data.completedAt', null);
+
+        $after = $rcv();
+        $this->assertFalse($after['completed']);
+        $this->assertSame($def, $after['comm']);
+        // Same record, same money: payments, invoice and outstanding are unchanged; other statuses kept.
+        foreach (['invoice', 'advance', 'partial', 'received', 'outstanding', 'payment_status'] as $k) {
+            $this->assertSame($before[$k], $after[$k], $k);
+        }
+        $this->assertSame(1, Order::count());
+        $this->assertCount(1, Order::first()->receipts);
+        $this->assertSame('YES', Order::first()->statuses['sizeqc']);
+        $this->assertFalse(Order::first()->isCompleted());
+    }
+
     public function test_production_status_column_is_removed_but_saved_values_are_kept(): void
     {
         $this->createOrder();
@@ -312,7 +342,7 @@ class CnsWorkbookRulesTest extends TestCase
         $this->assertSame('PARTIALLY PAID', $st['payment_status']); // advance + one more payment
         $this->assertEquals(30000, $st['advance']);
         $this->assertEquals(20000, $st['partial']);
-        $this->assertSame("Dear ANAND RAO,\n\nGreetings from Prestige Ventures.\n\nPlease find your payment statement for LAKE HOUSE (Project ID: PV-2610-001).\n\nInvoice Amount: ₹1,18,000\nTotal Received: ₹50,000\nOutstanding Balance: ₹68,000\n\nThe statement contains the payment details recorded for your project. Kindly review it and let us know if you have any questions.\n\nThanks,\nPrestige Ventures – Customer Support\n(A uPVC Windows & Doors Manufacturing Company)", $st['draft']['text']);
+        $this->assertSame("Dear ANAND RAO,\nPlease find the payment status for LAKE HOUSE:\n\nProject ID: PV-2610-001\nInvoice Amount: ₹1,18,000\nAmount Received: ₹50,000\nBalance Due: ₹68,000\n\nPlease let us know if you have any questions.\n\nRegards,\nPrestige Ventures - Finance & Accounts\nA uPVC Windows & Doors Manufacturing Company", $st['draft']['text']);
         $this->assertStringStartsWith('https://wa.me/919876543210?text=', $st['draft']['url']);
         $this->assertSame([['order_id' => 'PV-9999-999', 'reason' => 'Project not found.']], $res->json('skipped'));
     }
@@ -330,13 +360,13 @@ class CnsWorkbookRulesTest extends TestCase
         $this->assertSame('NEHA KULKARNI', $neha['customer']);
         $this->assertEquals(88000, $neha['outstanding']);
         $this->assertStringContainsString('Dear NEHA KULKARNI,', $neha['draft']['text']);
-        $this->assertStringContainsString("MAPLE HEIGHTS (Project ID: PV-2610-001).\n\nInvoice Amount: ₹1,18,000\nTotal Received: ₹30,000\nOutstanding Balance: ₹88,000", $neha['draft']['text']);
+        $this->assertStringContainsString("payment status for MAPLE HEIGHTS:\n\nProject ID: PV-2610-001\nInvoice Amount: ₹1,18,000\nAmount Received: ₹30,000\nBalance Due: ₹88,000", $neha['draft']['text']);
         $this->assertSame('919876500001', $neha['draft']['phone']);
         $this->assertStringStartsWith('https://wa.me/919876500001?text=Dear%20NEHA%20KULKARNI', $neha['draft']['url']);
 
         $karthik = $st['PV-2610-002'];
         $this->assertStringContainsString('Dear KARTHIK REDDY,', $karthik['draft']['text']);
-        $this->assertStringContainsString('Outstanding Balance: ₹18,000', $karthik['draft']['text']);
+        $this->assertStringContainsString('Balance Due: ₹18,000', $karthik['draft']['text']);
         $this->assertSame('919876500002', $karthik['draft']['phone']); // normalised from "+91 98765-00002"
         $this->assertStringNotContainsString('Neha', $karthik['draft']['text']);
 
@@ -390,17 +420,17 @@ class CnsWorkbookRulesTest extends TestCase
         $st = collect($this->withToken($this->token)->postJson('/api/admin/order-management/receivables/statements', ['ids' => ['PV-2610-001', 'PV-2610-002', 'PV-2610-003']])->json('statements'))->keyBy('id');
 
         $paid = $st['PV-2610-001']['draft'];
-        $this->assertStringContainsString('Outstanding Balance: ₹0', $paid['text']);
-        $this->assertStringContainsString('This project is fully paid and the outstanding balance is ₹0.', $paid['text']);
+        $this->assertStringContainsString('Balance Due: ₹0', $paid['text']);
+        $this->assertStringContainsString('Thank you. Your project is now fully paid.', $paid['text']);
         $this->assertDoesNotMatchRegularExpression('/kindly (pay|arrange)|please pay|payment at the earliest/i', $paid['text']);
         $this->assertSame('https://wa.me/919876543210?text='.rawurlencode($paid['text']), $paid['url']);
 
         $ab = $st['PV-2610-002']['draft'];
-        $this->assertStringContainsString('This project has been closed.', $ab['text']);
-        foreach (['Total Payments: ₹20,000', 'Total Refunded: ₹0', 'Net Amount Retained: ₹20,000', 'Balance After Abort: ₹0'] as $line) {
+        $this->assertStringContainsString('final payment status for the closed project', $ab['text']);
+        foreach (['Total Payments: ₹20,000', 'Amount Refunded: ₹0', 'Net Amount Retained: ₹20,000', 'Balance: ₹0'] as $line) {
             $this->assertStringContainsString($line, $ab['text']);
         }
-        $this->assertStringNotContainsString('Outstanding Balance', $ab['text']);
+        $this->assertStringNotContainsString('Balance Due', $ab['text']);
         $this->assertDoesNotMatchRegularExpression('/kindly (pay|arrange)|please pay/i', $ab['text']);
         $this->assertSame('919876505678', $ab['phone']);
 
@@ -593,7 +623,7 @@ class CnsWorkbookRulesTest extends TestCase
         $this->assertSame('LAKE HOUSE – BLOCK B', Order::first()->project);
         $st = $this->withToken($this->token)->postJson('/api/admin/order-management/receivables/statements', ['ids' => ['PV-2610-001']])->json('statements.0');
         $this->assertStringStartsWith("Dear ANAND RAO & SONS,\n", $st['draft']['text']);
-        $this->assertStringContainsString('LAKE HOUSE – BLOCK B (Project ID: PV-2610-001)', $st['draft']['text']);
+        $this->assertStringContainsString("payment status for LAKE HOUSE – BLOCK B:\n\nProject ID: PV-2610-001", $st['draft']['text']);
         $this->assertSame('Advance via NEFT ref aBc123', $st['ledger'][1]['details']);
     }
 
@@ -692,7 +722,7 @@ class CnsWorkbookRulesTest extends TestCase
         $this->assertSame([118000.0, 88000.0, 68000.0, 93000.0, 118000.0, 0.0], array_map(fn ($r) => (float) $r['balance'], $s['ledger']));
         $this->assertSame(['Refunded – Project aborted – Refund 1 of 2', 'Refunded – Project aborted – Refund 2 of 2'], array_values(array_column(array_filter($s['ledger'], fn ($r) => ! empty($r['refund'])), 'details')));
         $this->assertEquals($s['outstanding'], end($s['ledger'])['balance']);
-        foreach (['Total Payments: ₹50,000', 'Total Refunded: ₹50,000', 'Net Amount Retained: ₹0', 'Balance After Abort: ₹0'] as $line) {
+        foreach (['Total Payments: ₹50,000', 'Amount Refunded: ₹50,000', 'Net Amount Retained: ₹0', 'Balance: ₹0'] as $line) {
             $this->assertStringContainsString($line, $s['draft']['text']);
         }
         $this->assertContains('PV-2610-001', $this->ids('archive'));            // aborted → Archive, record kept

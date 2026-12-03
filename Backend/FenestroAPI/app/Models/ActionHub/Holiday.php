@@ -9,7 +9,7 @@ class Holiday extends Model
 {
     protected $table = 'action_hub_holidays';
 
-    protected $fillable = ['date', 'name', 'created_by'];
+    protected $fillable = ['date', 'name', 'description', 'created_by'];
 
     protected $casts = ['date' => 'date:Y-m-d'];
 }

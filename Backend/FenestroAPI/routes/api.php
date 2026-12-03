@@ -3,6 +3,7 @@
 use App\Http\Controllers\WhatsappWebhookController;
 use App\Http\Controllers\Admin\ActionHubController;
 use App\Http\Controllers\Admin\AdminUserController;
+use App\Http\Controllers\Admin\EmployeeController;
 use App\Http\Controllers\Admin\ArchiveController;
 use App\Http\Controllers\Admin\CnsDashboardController;
 use App\Http\Controllers\Admin\InventoryStockController;
@@ -20,6 +21,8 @@ use App\Http\Controllers\Partner\CommissionController as PartnerCommissionContro
 use App\Http\Controllers\Auth\AdminAuthController;
 use App\Http\Controllers\Display\OperationsDisplayController;
 use App\Http\Controllers\Auth\AuthController;
+use App\Http\Controllers\Admin\BillingDocumentController;
+use App\Http\Controllers\Admin\CalculationController;
 use App\Http\Controllers\LeadController;
 use App\Http\Controllers\MeasurementController;
 use App\Support\AdminReports;
@@ -132,6 +135,12 @@ Route::middleware(['auth:api', 'admin'])->prefix('admin')->group(function () {
         Route::post('/actions/{action}/ticket',   [ActionHubController::class, 'createTicket'])->whereNumber('action'); // older eligible actions; sends nothing
         Route::post('/holidays',                [ActionHubController::class, 'storeHoliday']);
         Route::delete('/holidays/{holiday}',    [ActionHubController::class, 'destroyHoliday'])->whereNumber('holiday');
+        // Team contacts: assignable people and their contact numbers (Snag / Service scheduled messages).
+        Route::post('/assignees',               [ActionHubController::class, 'storeAssignee']);
+        Route::put('/assignees/{assignee}',     [ActionHubController::class, 'updateAssignee'])->whereNumber('assignee');
+        // Delete → Team contact history (soft delete, never erased); Restore brings the same person back.
+        Route::delete('/assignees/{assignee}',  [ActionHubController::class, 'destroyAssignee'])->whereNumber('assignee');
+        Route::post('/assignees/{id}/restore',  [ActionHubController::class, 'restoreAssignee'])->whereNumber('id');
     });
 });
 
@@ -150,12 +159,47 @@ Route::middleware(['throttle:ops-display', 'ops_display'])->group(function () {
     Route::get('/display/operations', [OperationsDisplayController::class, 'index']);
 });
 
+/*
+|--------------------------------------------------------------------------
+| Insights → Employee Records & Payroll (Protected — admin role required; checked on every request)
+|--------------------------------------------------------------------------
+| Employees are soft-deleted (Deleted Employees) and restored with the same ID; attendance, advances and
+| history are never erased. Full Aadhaar / PAN only via /sensitive (audited; config employees.sensitive_admins).
+*/
+Route::middleware(['auth:api', 'admin', 'throttle:240,1,employees'])->prefix('admin')->group(function () {
+    Route::get('/employees',                          [EmployeeController::class, 'index']);
+    Route::post('/employees',                         [EmployeeController::class, 'store']);
+    Route::get('/employees/{id}',                     [EmployeeController::class, 'show'])->whereNumber('id');
+    Route::put('/employees/{id}',                     [EmployeeController::class, 'update'])->whereNumber('id');
+    Route::delete('/employees/{id}',                  [EmployeeController::class, 'destroy'])->whereNumber('id');   // → Deleted Employees
+    Route::put('/employees/{id}/rehire-decision',     [EmployeeController::class, 'rehireDecision'])->whereNumber('id');
+    Route::post('/employees/{id}/restore',            [EmployeeController::class, 'restore'])->whereNumber('id');
+    Route::post('/employees/{id}/photo',              [EmployeeController::class, 'uploadPhoto'])->whereNumber('id');
+    Route::get('/employees/{id}/photo',               [EmployeeController::class, 'photo'])->whereNumber('id');
+    Route::get('/employees/{id}/sensitive',           [EmployeeController::class, 'sensitive'])->whereNumber('id')->middleware('throttle:30,1,employee-sensitive');
+    Route::get('/employees/{id}/audit',               [EmployeeController::class, 'audit'])->whereNumber('id');
+    Route::get('/employees/{id}/attendance',          [EmployeeController::class, 'attendance'])->whereNumber('id');
+    Route::put('/employees/{id}/attendance',          [EmployeeController::class, 'saveAttendance'])->whereNumber('id');
+    Route::get('/employees/{id}/advances',            [EmployeeController::class, 'advances'])->whereNumber('id');
+    Route::post('/employees/{id}/advances',           [EmployeeController::class, 'storeAdvance'])->whereNumber('id');
+    Route::put('/employees/{id}/advances/{advance}',  [EmployeeController::class, 'updateAdvance'])->whereNumber(['id', 'advance']);
+    Route::delete('/employees/{id}/advances/{advance}', [EmployeeController::class, 'destroyAdvance'])->whereNumber(['id', 'advance']);
+    // Company holiday calendar (shared with Action Hub's working calendar).
+    Route::get('/employee-holidays',                  [EmployeeController::class, 'holidays']);
+    Route::post('/employee-holidays',                 [EmployeeController::class, 'storeHoliday']);
+    Route::put('/employee-holidays/{holiday}',        [EmployeeController::class, 'updateHoliday'])->whereNumber('holiday');
+    Route::delete('/employee-holidays/{holiday}',     [EmployeeController::class, 'destroyHoliday'])->whereNumber('holiday');
+});
+
 Route::middleware(['auth:api', 'admin'])->prefix('admin/order-management')->group(function () {
     Route::get('/data', [OrderManagementController::class, 'index']);
     // CNS Dashboard: red / orange overview of Production Readiness, Receivables, Action Hub and Inventory (read-only).
     Route::get('/cns-dashboard', [CnsDashboardController::class, 'index']);
 
     Route::post('/orders',          [OrderManagementController::class, 'storeOrder']);
+    // Lead Order: LEAD-WON leads offered in Customer & Order Record, and creating a project from one (one per lead).
+    Route::get('/won-leads',        [OrderManagementController::class, 'wonLeads']);
+    Route::post('/lead-orders',     [OrderManagementController::class, 'storeLeadOrder']);
     Route::put('/orders/{code}',    [OrderManagementController::class, 'updateOrder']);
 
     Route::post('/inventory',       [OrderManagementController::class, 'storeInventory']);
@@ -242,3 +286,45 @@ Route::middleware(['auth:api', 'internal'])->group(function () {
 */
 Route::get('/whatsapp/webhook', [WhatsappWebhookController::class, 'verify'])->middleware('throttle:30,1');
 Route::post('/whatsapp/webhook', [WhatsappWebhookController::class, 'receive'])->middleware('throttle:600,1');
+
+/*
+|--------------------------------------------------------------------------
+| Invoice & Quotation (admins). An e-Way Bill PDF is read in the admin page (it never reaches the server), checked
+| and printed in the Prestige Ventures I66 layout. The server stores the document data, recalculates every total
+| and refuses to generate while values are missing, invalid or unchecked. Removal keeps the history.
+|--------------------------------------------------------------------------
+*/
+Route::middleware(['auth:api', 'admin', 'throttle:240,1,billing'])->prefix('admin')->group(function () {
+    Route::get('/billing-documents',                   [BillingDocumentController::class, 'index']);
+    Route::post('/billing-documents',                  [BillingDocumentController::class, 'store']);
+    Route::post('/billing-documents/check-duplicate',  [BillingDocumentController::class, 'checkDuplicate']);
+    Route::get('/billing-documents/{id}',              [BillingDocumentController::class, 'show'])->whereNumber('id');
+    Route::put('/billing-documents/{id}',              [BillingDocumentController::class, 'update'])->whereNumber('id');
+    Route::delete('/billing-documents/{id}',           [BillingDocumentController::class, 'destroy'])->whereNumber('id');
+    Route::post('/billing-documents/{id}/generate',    [BillingDocumentController::class, 'generate'])->whereNumber('id');
+});
+
+/*
+|--------------------------------------------------------------------------
+| Invoice & Quotation → Calculation (Super Admin only). Every other account, admins included, gets a 404.
+| Projects are independent; one calculation per project and month; finalized months are frozen snapshots.
+|--------------------------------------------------------------------------
+*/
+Route::middleware(['auth:api', 'admin', 'super_admin', 'throttle:240,1,calculation'])->prefix('admin/calculation')->group(function () {
+    Route::get('/access',                   [CalculationController::class, 'access']);
+    Route::get('/partners',                 [CalculationController::class, 'partners']);
+    Route::post('/partners',                [CalculationController::class, 'savePartners']);
+    Route::get('/partners/{id}/delete-impact', [CalculationController::class, 'deletePartnersImpact'])->whereNumber('id');
+    Route::delete('/partners/{id}',         [CalculationController::class, 'deletePartners'])->whereNumber('id');
+    Route::get('/projects',                 [CalculationController::class, 'projects']);
+    // Projects come from Analytics (Customer & Orders): the list to choose from; start = POST /projects {order_code}.
+    Route::get('/analytics-projects',       [CalculationController::class, 'analyticsProjects']);
+    Route::post('/projects',                [CalculationController::class, 'storeProject']);
+    Route::get('/projects/{id}',            [CalculationController::class, 'showProject'])->whereNumber('id');
+    Route::put('/projects/{id}',            [CalculationController::class, 'updateProject'])->whereNumber('id');
+    Route::post('/projects/{id}/months',    [CalculationController::class, 'storeMonth'])->whereNumber('id');
+    Route::get('/months/{id}',              [CalculationController::class, 'showMonth'])->whereNumber('id');
+    Route::put('/months/{id}',              [CalculationController::class, 'updateMonth'])->whereNumber('id');
+    Route::post('/months/{id}/finalize',    [CalculationController::class, 'finalizeMonth'])->whereNumber('id');
+    Route::post('/months/{id}/reopen',      [CalculationController::class, 'reopenMonth'])->whereNumber('id');
+});

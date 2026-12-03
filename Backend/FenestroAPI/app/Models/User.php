@@ -39,6 +39,7 @@ class User extends Authenticatable implements JWTSubject
             'email_verified_at' => 'datetime',
             'otp_expires_at'    => 'datetime',
             'password'          => 'hashed',
+            'is_super_admin'    => 'boolean',
         ];
     }
 
@@ -69,6 +70,15 @@ class User extends Authenticatable implements JWTSubject
     public function isAdmin(): bool
     {
         return $this->role === 'admin' && (int) $this->is_active === 1;
+    }
+
+    /**
+     * The Super Admin: an active admin with the is_super_admin flag (set only with `php artisan admin:super-admin`).
+     * Only the Super Admin can use Invoice & Quotation → Calculation.
+     */
+    public function isSuperAdmin(): bool
+    {
+        return $this->isAdmin() && (bool) $this->is_super_admin;
     }
 
     public function isInternalTeam(): bool

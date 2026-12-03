@@ -3,8 +3,11 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Models\Lead;
 use App\Models\OrderManagement\InventoryProfile;
 use App\Models\OrderManagement\Order;
+use App\Support\LeadOrders;
+use App\Support\LeadWorkflow;
 use App\Support\OrderManagement;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
@@ -49,7 +52,83 @@ class OrderManagementController extends Controller
                 'server_time'        => OrderManagement::iso(now()),
                 'statement_drafts'   => (bool) config('cns.whatsapp.statement_drafts_enabled'),
             ],
+            // Fenestro leads with status LEAD-WON, each awaiting an order or already converted (Lead Order).
+            'wonLeads'  => LeadOrders::wonLeads(),
         ]);
+    }
+
+    // ── Lead Order: Fenestro LEAD-WON lead → Customer & Orders project ──
+
+    /** Won leads (refreshed when the Lead Order form opens). */
+    public function wonLeads(): JsonResponse
+    {
+        return response()->json(['data' => LeadOrders::wonLeads()]);
+    }
+
+    /**
+     * Create a Customer & Orders project from a won lead: the same fields, validation and saving as a new
+     * order (storeOrder), plus the link to the lead. One project per lead, enforced here on the locked rows
+     * and by the unique om_orders.lead_id index, so two admins can never convert the same lead. The lead and
+     * its history are kept unchanged; a "Project linked" entry is added to the history.
+     */
+    public function storeLeadOrder(Request $request): JsonResponse
+    {
+        $data = $this->validateOrder($request);
+        $extra = $request->validate([
+            'leadId'     => ['required', 'integer', 'min:1'],
+            // Write-off is not offered while creating from a lead (write off later from the order, if ever).
+            'writtenOff' => ['sometimes', 'in:No'],
+        ], [
+            'leadId.required'  => 'Choose the customer and project of the won lead.',
+            'writtenOff.in'    => 'Create the order first; a write-off can be recorded afterwards from the order.',
+        ]);
+        $this->checkReceipts($data['receipts'] ?? []);
+        unset($data['writeOffConfirm'], $data['writeOffExpected']);
+
+        try {
+            $order = $this->createWithUniqueCode(function () use ($data, $extra, $request) {
+                $code = $this->pickCode($data['id'] ?? null, OrderManagement::ORDER_CODE_PATTERN, Order::class, fn () => OrderManagement::nextOrderCode());
+
+                return DB::transaction(function () use ($data, $extra, $code, $request) {
+                    $lead = Lead::whereKey($extra['leadId'])->lockForUpdate()->first();
+                    if (! $lead) {
+                        abort(response()->json(['message' => 'That lead no longer exists. Refresh and choose again.'], 404));
+                    }
+                    if ($lead->status_code !== LeadWorkflow::WON) {
+                        abort(response()->json(['message' => "Lead {$lead->lead_no} is not LEAD-WON, so an order cannot be created from it."], 422));
+                    }
+                    $existing = Order::where('lead_id', $lead->id)->lockForUpdate()->value('code');
+                    if ($existing) {
+                        abort(response()->json(['message' => "This project already has an order ({$existing}). It is no longer available.", 'orderId' => $existing], 409));
+                    }
+                    // Customer and project come from the lead (the form shows them read-only); a lead without a
+                    // project name takes the name typed on the form.
+                    $data['customer'] = $lead->client_name;
+                    if (trim((string) $lead->project_name) !== '') {
+                        $data['project'] = $lead->project_name;
+                    }
+                    $data['writtenOff'] = 'No';
+                    $order = Order::create($this->orderAttributes($data) + [
+                        'code'       => $code,
+                        'created_by' => $request->user()->id,
+                        'updated_by' => $request->user()->id,
+                    ]);
+                    $order->forceFill(['lead_id' => $lead->id])->save();
+                    $this->syncReceipts($order, $data['receipts'] ?? []);
+                    LeadWorkflow::log($lead, 'project_linked', $request->user(), ['details' => ['from' => null, 'project' => $order->code, 'via' => 'Lead Order']]);
+
+                    return $order;
+                });
+            });
+        } catch (UniqueConstraintViolationException $e) {
+            // The other admin's order for this lead was committed first (unique om_orders.lead_id).
+            if (Order::where('lead_id', $extra['leadId'])->exists()) {
+                return response()->json(['message' => 'This project was just converted by someone else. It is no longer available.'], 409);
+            }
+            throw $e;
+        }
+
+        return response()->json(['data' => $order->fresh('receipts')->toDashboard(), 'wonLeads' => LeadOrders::wonLeads()], 201);
     }
 
     // ── Orders ─────────────────────────────────────────────────────────

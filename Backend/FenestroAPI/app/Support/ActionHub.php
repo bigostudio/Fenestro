@@ -4,6 +4,7 @@ namespace App\Support;
 
 use App\Models\ActionHub\Action;
 use App\Models\ActionHub\ActionEvent;
+use App\Models\ActionHub\Assignee;
 use App\Models\ActionHub\Holiday;
 use App\Models\User;
 use Carbon\CarbonImmutable;
@@ -132,6 +133,40 @@ class ActionHub
         }
 
         return implode('', $parts);
+    }
+
+    /**
+     * "Assigned To" names in dropdown order (Action Hub → Team contacts, table action_hub_assignees).
+     * Falls back to config action_hub.assignees only if the table is empty or not migrated yet.
+     *
+     * @return string[]
+     */
+    public static function assignees(): array
+    {
+        try {
+            $names = Assignee::ordered()->pluck('name')->all();
+            // Fallback only before the table is filled (never because everyone was moved to history).
+            $empty = ! $names && ! Assignee::withTrashed()->exists();
+        } catch (\Illuminate\Database\QueryException) {
+            [$names, $empty] = [[], true];
+        }
+
+        return $empty ? array_values((array) config('action_hub.assignees', [])) : $names;
+    }
+
+    /**
+     * Names in Team contact history (deleted people): not offered for new assignments, but kept on the actions
+     * already assigned to them and selectable in the "Assigned to" filter / reports.
+     *
+     * @return string[]
+     */
+    public static function deletedAssignees(): array
+    {
+        try {
+            return Assignee::onlyTrashed()->orderBy('sort_order')->orderBy('id')->pluck('name')->all();
+        } catch (\Illuminate\Database\QueryException) {
+            return [];
+        }
     }
 
     /** Text shown for a stored action value ("Installation" → "Scheduled Installation"). */

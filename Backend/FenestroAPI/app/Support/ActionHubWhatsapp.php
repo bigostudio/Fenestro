@@ -4,6 +4,7 @@ namespace App\Support;
 
 use App\Models\ActionHub\Action;
 use App\Models\ActionHub\ActionEvent;
+use App\Models\ActionHub\Assignee;
 use App\Models\ActionHub\Message;
 use App\Models\User;
 use App\Services\WhatsAppService;
@@ -59,6 +60,15 @@ class ActionHubWhatsapp
         'delayed_internal' => 'WHATSAPP_AH_TEMPLATE_DELAYED', 'rescheduled_customer' => 'WHATSAPP_AH_TEMPLATE_RESCHEDULED',
         'postponed_customer' => 'WHATSAPP_AH_TEMPLATE_POSTPONED', 'cancelled_customer' => 'WHATSAPP_AH_TEMPLATE_CANCELLED_CUSTOMER',
         'cancelled_internal' => 'WHATSAPP_AH_TEMPLATE_CANCELLED_INTERNAL', 'general' => 'WHATSAPP_AH_TEMPLATE_GENERAL',
+    ];
+
+    /**
+     * Server setting of the approved Meta template for the Snag / Service versions of these messages, which
+     * also carry the assigned person's name and contact number (templates.*.with_assignee, 2026-11-18).
+     */
+    public const ASSIGNEE_TEMPLATE_ENV = [
+        'scheduled' => 'WHATSAPP_AH_TEMPLATE_SCHEDULED_ASSIGNEE',
+        'rescheduled_customer' => 'WHATSAPP_AH_TEMPLATE_RESCHEDULED_ASSIGNEE',
     ];
 
     /** Counter row of the serial shared by all ticket prefixes. */
@@ -121,6 +131,95 @@ class ActionHubWhatsapp
     public static function label(?string $key): string
     {
         return self::templates()[$key]['label'] ?? (string) $key;
+    }
+
+    /**
+     * Whether message $key of this action is the version with the assigned person's name and contact
+     * number: Snag and Service (config assignee_contact_actions), "Service Scheduled" and "Rescheduled".
+     */
+    public static function usesAssignee(Action $a, string $key): bool
+    {
+        if (! isset(self::templates()[$key]['with_assignee'])) {
+            return false;
+        }
+        $type = self::serviceAction($a->action_type) ?? $a->action_type;
+
+        return in_array($type, (array) config('action_hub.assignee_contact_actions', []), true);
+    }
+
+    /**
+     * Message $key as it applies to this action: label, text, params and Meta template (the
+     * assigned-person version for Snag / Service where usesAssignee()).
+     *
+     * @return array{label: string, text: string, params: string[], meta: ?string}
+     */
+    public static function template(Action $a, string $key): array
+    {
+        $t = self::templates()[$key] ?? ['label' => $key, 'text' => '', 'params' => [], 'meta' => null];
+        if (self::usesAssignee($a, $key)) {
+            $v = $t['with_assignee'];
+            $t = ['label' => $t['label'], 'text' => $v['text'], 'params' => $v['params'], 'meta' => $v['meta'] ?? null];
+        }
+        unset($t['with_assignee']);
+
+        return $t;
+    }
+
+    /** templateProblem() for the version of message $key this action uses. */
+    public static function templateProblemFor(Action $a, string $key): ?string
+    {
+        if (! self::usesAssignee($a, $key)) {
+            return self::templateProblem($key);
+        }
+        if (trim((string) (self::template($a, $key)['meta'] ?? '')) !== '' || config('action_hub.whatsapp.allow_session_text')) {
+            return null;
+        }
+
+        return 'No approved WhatsApp template is configured for “'.self::label($key).'” with the assigned person’s contact details (Snag / Service). WhatsApp delivers business-started messages only as approved templates: set '
+            .self::ASSIGNEE_TEMPLATE_ENV[$key].' to the approved template’s name on the server.';
+    }
+
+    /**
+     * Demo data (customer tagged "[DEMO]"): its fictional number is never used as a
+     * WhatsApp recipient and nothing is ever sent for it — Send WhatsApp opens WhatsApp without a recipient, as
+     * demo orders and demo leads do.
+     */
+    public static function isDemo(Action $a): bool
+    {
+        return str_starts_with(mb_strtoupper(ltrim((string) $a->customer)), '[DEMO]');
+    }
+
+    /** The Team contacts entry of the person assigned to this action (matched by name), or null. */
+    public static function assigneeContact(Action $a): ?Assignee
+    {
+        $name = trim((string) $a->assigned_to);
+
+        // Also people in Team contact history: their actions keep showing who was assigned.
+        return $name === '' ? null : Assignee::withTrashed()->where('name', $name)->first();
+    }
+
+    /**
+     * Why the assigned-person version of a message cannot be prepared (no person, not in Team contacts,
+     * or no valid contact number), or null when it can. Never builds a message with an empty number.
+     */
+    public static function assigneeProblem(Action $a): ?string
+    {
+        $name = trim((string) $a->assigned_to);
+        if ($name === '') {
+            return 'No person is assigned to this action. Choose the assigned person (Edit → Submit) first.';
+        }
+        $person = self::assigneeContact($a);
+        if (! $person) {
+            return "{$name} is not in Action Hub → Team contacts. Assign a listed person (Edit → Submit) first.";
+        }
+        if ($person->trashed()) {
+            return "{$name} was removed from Team contacts (see Team contact history). Restore them there, or assign an active team member (Edit → Submit), before sending this message.";
+        }
+        if (! $person->displayPhone()) {
+            return "No contact number is saved for {$name}, the assigned person. Add it in Action Hub → Team contacts; the message includes it so the customer can call them directly.";
+        }
+
+        return null;
     }
 
     public static function confirmation(string $key): ?string
@@ -248,6 +347,18 @@ class ActionHubWhatsapp
      */
     public static function templateState(Action $a, string $key, ?CarbonInterface $now = null): array
     {
+        $state = self::baseState($a, $key, $now);
+        // Snag / Service scheduled messages carry the assigned person's number: never prepared without it.
+        if ($state['available'] && self::usesAssignee($a, $key) && ($problem = self::assigneeProblem($a))) {
+            return ['available' => false, 'reason' => $problem, 'group' => null, 'scheduled_for' => null];
+        }
+
+        return $state;
+    }
+
+    /** templateState() before the assigned-person check. */
+    private static function baseState(Action $a, string $key, ?CarbonInterface $now = null): array
+    {
         $now ??= now();
         $sched = $a->scheduled_at;
         $future = $sched && $sched->gt($now);
@@ -317,11 +428,16 @@ class ActionHubWhatsapp
         return [
             'customer_name' => OrderManagement::upper($a->customer),
             'service_type' => self::serviceType($a),
+            // The activity in lower case for "Your service / snag has been scheduled" (never "Service service").
+            'service_name' => mb_strtolower(self::serviceType($a)),
             'ticket_no' => (string) $a->ticket_no,
             'date' => (string) ActionHub::local($when, 'd M Y'),
             'time' => (string) ActionHub::local($when, 'h:i A'),
             'feedback_link' => trim((string) config('action_hub.whatsapp.feedback_link')),
             'message' => self::cleanMessage($message),
+            // Snag / Service scheduled messages: the person assigned to THIS action and their saved number only.
+            'assigned_person' => trim((string) $a->assigned_to),
+            'assigned_phone' => (string) self::assigneeContact($a)?->displayPhone(),
         ];
     }
 
@@ -336,6 +452,17 @@ class ActionHubWhatsapp
     public static function cleanMessage(?string $message): string
     {
         return trim((string) preg_replace('/\s+/u', ' ', (string) $message));
+    }
+
+    /** Message $key of this action with its values (the assigned-person version where it applies). */
+    public static function textFor(Action $a, string $key, array $values): string
+    {
+        $vars = [];
+        foreach ($values as $k => $v) {
+            $vars['{'.$k.'}'] = $v;
+        }
+
+        return strtr((string) self::template($a, $key)['text'], $vars);
     }
 
     public static function text(string $key, array $values): string
@@ -401,27 +528,32 @@ class ActionHubWhatsapp
         $values['message'] = '{message}';
         $messages = $a->messages()->get();
         $templates = [];
+        $assigneeProblem = self::assigneeProblem($a);
         foreach (self::keysFor($a) as $key) {
-            $t = self::templates()[$key];
+            $t = self::template($a, $key);
             $state = self::templateState($a, $key);
+            $withAssignee = self::usesAssignee($a, $key);
             $row = $state['group'] && $key !== self::GENERAL ? $messages->firstWhere('dedupe_key', $state['group']) : null;
             $templates[] = [
                 'key' => $key,
                 'label' => $t['label'],
                 'available' => $state['available'],
                 'reason' => $state['reason'],
-                'text' => self::text($key, $values),
+                // No text when the assigned person's number is missing: an incomplete message is never prepared.
+                'text' => $withAssignee && $assigneeProblem ? '' : self::textFor($a, $key, $values),
                 'uses_schedule' => in_array('date', $t['params'], true),
+                'with_assignee' => $withAssignee,
                 'confirm' => self::confirmation($key),
                 'needs_message' => $key === self::GENERAL,
                 'meta_template' => (bool) ($t['meta'] ?? null),
                 // Fits the action, but this server has no approved template for it: preview only.
-                'template_problem' => self::templateProblem($key),
+                'template_problem' => self::templateProblemFor($a, $key),
                 // This occasion's message so far: already accepted (not sent again) or a failed try.
                 'current' => $row ? self::present($row) : null,
             ];
         }
-        $to = self::recipient($a->phone);
+        $demo = self::isDemo($a);
+        $to = $demo ? null : self::recipient($a->phone);
         $digits = preg_replace('/\D+/', '', (string) $a->phone);
         $eligible = self::spec($a->action_type) !== null;
 
@@ -439,13 +571,22 @@ class ActionHubWhatsapp
             'version' => $a->version,
             'scheduled_local' => ActionHub::local($a->scheduled_at),
             'scheduled_display' => $values['date'].' at '.$values['time'],
+            // The assigned person and the number their Snag / Service messages give the customer (this person only).
+            'assignee' => [
+                'name' => $values['assigned_person'] !== '' ? $values['assigned_person'] : null,
+                'phone' => $values['assigned_phone'] !== '' ? $values['assigned_phone'] : null,
+                'in_messages' => self::usesAssignee($a, 'scheduled'),
+                'problem' => self::usesAssignee($a, 'scheduled') ? $assigneeProblem : null,
+            ],
             // The number saved on this action, as it is sent (international format). Only admins see this page.
             'phone' => $to ? '+'.substr($to, 0, 2).' '.substr($to, 2, 5).' '.substr($to, 7) : ($digits !== '' ? $a->phone : null),
             'recipient' => $to ? WhatsAppService::mask($to) : null,
             // The same number in the form WhatsApp chat links use (e.g. 919876543210): Send WhatsApp opens
             // this customer's chat with the message filled in (same click-to-chat as Send Statement).
             'wa_number' => $to,
-            'recipient_problem' => $to ? null : ($digits === ''
+            // Demo record: WhatsApp opens without a recipient (choose a chat to test); never sent by the server.
+            'demo' => $demo,
+            'recipient_problem' => $to || $demo ? null : ($digits === ''
                 ? 'No WhatsApp number is saved on this action. Add the customer’s 10-digit mobile number (Edit → Submit) before sending.'
                 : 'The saved number is not a valid 10-digit Indian mobile number. Correct it (Edit → Submit) before sending.'),
             'cannot_send' => self::cannotSend($a, $a->ticket_no),
@@ -470,6 +611,9 @@ class ActionHubWhatsapp
         $message = self::cleanMessage($message);
         if ($key === self::GENERAL && $message === '') {
             return $out(false, null, 'Type the message to send. Nothing was sent.', refused: 'not_available');
+        }
+        if (self::isDemo($a)) {
+            return $out(false, null, 'Demo record: WhatsApp messages are never sent for demo data. Use Open WhatsApp (it opens without a recipient) to test the message. Nothing was sent.', refused: 'not_available');
         }
 
         // Claim the send in one transaction that re-reads the action, so a change made after the
@@ -536,8 +680,8 @@ class ActionHubWhatsapp
         $fresh = $claim['action'];
         $to = self::recipient($fresh->phone);
         // Safety net below the endpoint (settings changed while a request was running).
-        $problem = self::configProblem($wa) ?? self::templateProblem($key);
-        $tpl = self::templates()[$key];
+        $problem = self::configProblem($wa) ?? self::templateProblemFor($fresh, $key);
+        $tpl = self::template($fresh, $key);
         if ($problem) {
             [$status, $error, $messageId] = [self::NOT_CONFIGURED, $problem.' The message was NOT sent.', null];
         } elseif (! $to) {
@@ -546,7 +690,7 @@ class ActionHubWhatsapp
             $values = self::values($fresh, $msg->scheduled_for, $message);
             $meta = (string) ($tpl['meta'] ?? '');
             $r = $wa->sendMessage(
-                $to, self::text($key, $values),
+                $to, self::textFor($fresh, $key, $values),
                 $meta !== '' ? $meta : null, array_map(fn ($p) => $values[$p] ?? '', $tpl['params']),
                 (string) config('action_hub.whatsapp.template_language', 'en'),
             );

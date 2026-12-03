@@ -14,6 +14,7 @@ return Application::configure(basePath: dirname(__DIR__))
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->alias([
             'admin'             => \App\Http\Middleware\AdminMiddleware::class,
+            'super_admin'       => \App\Http\Middleware\SuperAdminMiddleware::class, // Invoice & Quotation → Calculation
             'internal'          => \App\Http\Middleware\InternalAccessMiddleware::class,
             'approved_partner'  => \App\Http\Middleware\ApprovedPartnerMiddleware::class,
             'partner_session'   => \App\Http\Middleware\EnsureTemporaryAccessIsLive::class,
@@ -26,6 +27,7 @@ return Application::configure(basePath: dirname(__DIR__))
         foreach ([
             \App\Http\Middleware\EnsureTemporaryAccessIsLive::class,
             \App\Http\Middleware\AdminMiddleware::class,
+            \App\Http\Middleware\SuperAdminMiddleware::class,
             \App\Http\Middleware\InternalAccessMiddleware::class,
             \App\Http\Middleware\ApprovedPartnerMiddleware::class,
         ] as $accessCheck) {

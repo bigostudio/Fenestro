@@ -213,6 +213,7 @@ final class LeadWorkflow
             $lead = new Lead([
                 'referral_partner_id' => $in['referral_partner_id'] ?? null,
                 'client_name' => trim((string) $in['client_name']),
+                'project_name' => self::cleanProjectName($in['project_name'] ?? null),
                 'client_phone' => (string) $in['client_phone'],
                 'type' => (string) $in['type'],
                 'notes' => self::cleanNotes($in['notes'] ?? null),
@@ -287,6 +288,13 @@ final class LeadWorkflow
                     }
                     $l->{$f} = $value;
                 }
+            }
+            if (array_key_exists('project_name', $in)) {
+                $project = self::cleanProjectName($in['project_name']);
+                if ($l->project_name !== $project) {
+                    $changed[] = 'project_name';
+                }
+                $l->project_name = $project;
             }
             if (array_key_exists('assigned_to', $in)) {
                 $l->assigned_to = $in['assigned_to'] ?: null;
@@ -462,6 +470,7 @@ final class LeadWorkflow
             'id' => $l->id,
             'lead_no' => $l->lead_no,
             'client_name' => $l->client_name,
+            'project_name' => $l->project_name,
             'client_phone' => $l->client_phone,
             'type' => $l->type,
             'notes' => $l->notes,
@@ -511,14 +520,67 @@ final class LeadWorkflow
 
     // ── WhatsApp drafts ─────────────────────────────────────────────────
 
+    /** Lead status → approved customer message (config/whatsapp_messages.php, Fenestro_Lead_Messages.pdf of 2026-12-03). */
+    public const CUSTOMER_MESSAGES = [
+        self::RECEIVED => ['lead', 'enquiry_received'],
+        'ATT-1-NP' => ['lead', 'attempt_1_not_reachable'], 'ATT-1-CALL-LATER' => ['lead', 'attempt_1_call_back'],
+        'ATT-2-NP' => ['lead', 'attempt_2_not_reachable'], 'ATT-2-CALL-LATER' => ['lead', 'attempt_2_call_back'],
+        'ATT-3-NP' => ['lead', 'attempt_3_not_reachable'], 'ATT-3-CALL-LATER' => ['lead', 'attempt_3_call_back'],
+        'MSRMT-SCH' => ['lead', 'measurement_scheduled'],
+        'MSRMT-INC' => ['lead', 'measurement_incomplete'],
+        'MSRMT-DLY-RESCLD-ID' => ['lead', 'measurement_rescheduled_internal'],
+        'MSRMT-DLY-RESCLD-CD' => ['lead', 'measurement_rescheduled_customer'],
+        self::FULL => ['lead', 'measurement_completed'],
+        'QUOTE-SHARED' => ['lead', 'quotation_shared'],             // the Leads version (Customer & Orders keeps its own)
+        'MSRMT-ABRT-PV' => ['lead', 'closed_internal'],
+        'MSRMT-ABRT-CL' => ['lead', 'closed_customer'],
+        'LEAD-WON' => ['lead', 'lead_won'],
+        'LEAD-LOST' => ['lead', 'closed_customer'],                  // closed at the customer's side / unable to reach
+    ];
+
+    /**
+     * Lead status → message for the referring partner: the partner version of the customer message for the same
+     * status (Fenestro_Lead_Messages.pdf of 2026-12-03, addressed to {partner_name}).
+     */
+    public const PARTNER_MESSAGES = [
+        self::RECEIVED => ['lead_partner', 'referral_received'],
+        'ATT-1-NP' => ['lead_partner', 'attempt_1_not_reachable'], 'ATT-1-CALL-LATER' => ['lead_partner', 'attempt_1_call_back'],
+        'ATT-2-NP' => ['lead_partner', 'attempt_2_not_reachable'], 'ATT-2-CALL-LATER' => ['lead_partner', 'attempt_2_call_back'],
+        'ATT-3-NP' => ['lead_partner', 'attempt_3_not_reachable'], 'ATT-3-CALL-LATER' => ['lead_partner', 'attempt_3_call_back'],
+        'MSRMT-SCH' => ['lead_partner', 'measurement_scheduled'],
+        'MSRMT-INC' => ['lead_partner', 'measurement_incomplete'],
+        'MSRMT-DLY-RESCLD-ID' => ['lead_partner', 'measurement_rescheduled_internal'],
+        'MSRMT-DLY-RESCLD-CD' => ['lead_partner', 'measurement_rescheduled_customer'],
+        self::FULL => ['lead_partner', 'measurement_completed'],
+        'QUOTE-SHARED' => ['lead_partner', 'quotation_shared'],
+        'MSRMT-ABRT-PV' => ['lead_partner', 'closed_internal'],
+        'MSRMT-ABRT-CL' => ['lead_partner', 'closed_customer'],
+        'LEAD-WON' => ['lead_partner', 'lead_won'],
+        'LEAD-LOST' => ['lead_partner', 'closed_customer'],             // as for the customer: closed / unable to reach
+    ];
+
+    /** What to tell the admin when a placeholder has no value on the lead. */
+    private const MISSING = [
+        'customer_name' => 'the customer name',
+        'project_name' => 'the project name (Edit lead → Project name)',
+        'partner_name' => 'the referring partner’s name',
+        'date' => 'the measurement date and time',
+        'time' => 'the measurement date and time',
+        'callback_date' => 'the call-back date (enter it in the WhatsApp dialog)',
+    ];
+
+    /** Call Back Requested statuses: their messages' {date} is the call-back date entered in the WhatsApp dialog. */
+    public const CALL_BACK_STATUSES = ['ATT-1-CALL-LATER', 'ATT-2-CALL-LATER', 'ATT-3-CALL-LATER'];
+
     /**
      * Messages for the chosen recipients (click-to-chat drafts, the same workflow as Action Hub and
      * Receivables: the admin opens the chat and presses Send in WhatsApp — nothing is sent from the
-     * server, so nothing is ever reported as sent).
+     * server, so nothing is ever reported as sent). Texts are the approved messages for the lead's
+     * status; a draft is never prepared while one of its placeholders has no value.
      *
-     * @return array{recipients: list<array{kind: string, name: string, phone: string, wa_number: ?string, text: string}>, problem: ?string}
+     * @return array{recipients: list<array{kind: string, name: string, phone: string, wa_number: ?string, text: string, label: string}>, problem: ?string}
      */
-    public static function whatsappDrafts(Lead $l, bool $toPartner, bool $toCustomer, ?CarbonInterface $now = null): array
+    public static function whatsappDrafts(Lead $l, bool $toPartner, bool $toCustomer, ?CarbonInterface $now = null, ?string $callbackDate = null): array
     {
         if (! $toPartner && ! $toCustomer) {
             return ['recipients' => [], 'problem' => 'Select at least one recipient'];
@@ -530,19 +592,41 @@ final class LeadWorkflow
             return ['recipients' => [], 'problem' => 'The customer phone number is missing or not a 10-digit mobile number.'];
         }
 
-        $when = $l->scheduled_at ? self::local($l->scheduled_at, 'd M Y').' at '.self::local($l->scheduled_at, 'h:i A') : null;
-        $out = [];
-        if ($toCustomer) {
-            $out[] = self::recipient($l, 'customer', $l->client_name, $l->client_phone, self::customerText($l, $when));
+        $values = [
+            'customer_name' => trim((string) $l->client_name),
+            'project_name' => trim((string) $l->project_name),
+            'partner_name' => trim((string) $l->partner?->name),
+            // {date}/{time}: the measurement appointment (only the scheduled-measurement messages use them).
+            'date' => $l->scheduled_at ? self::local($l->scheduled_at, 'd M Y') : null,
+            'time' => $l->scheduled_at ? self::local($l->scheduled_at, 'h:i A') : null,
+        ];
+        $callBack = in_array($l->status_code, self::CALL_BACK_STATUSES, true);
+        if ($callBack) {
+            // Call Back Requested: {date} is the call-back date the admin entered for this draft (never a measurement date).
+            $values['date'] = $callbackDate ? CarbonImmutable::createFromFormat('!Y-m-d', $callbackDate, self::timezone())->format('d M Y') : null;
         }
-        if ($toPartner) {
-            $out[] = self::recipient($l, 'partner', $l->partner->name, $l->partner->phone, self::partnerText($l, $when));
+        $out = [];
+        foreach (array_filter([$toCustomer ? 'customer' : null, $toPartner ? 'partner' : null]) as $kind) {
+            [$cat, $key] = ($kind === 'customer' ? self::CUSTOMER_MESSAGES : self::PARTNER_MESSAGES)[$l->status_code] ?? [null, null];
+            if (! $key) {
+                return ['recipients' => [], 'problem' => 'There is no approved WhatsApp message for the status “'.self::label($l->status_code).'”.'];
+            }
+            $filled = WhatsappMessages::fill(WhatsappMessages::text($cat, $key), $values);
+            if ($filled['text'] === null) {
+                $need = array_values(array_unique(array_map(fn ($f) => self::MISSING[$callBack && $f === 'date' ? 'callback_date' : $f] ?? $f, $filled['missing'])));
+
+                return ['recipients' => [], 'problem' => 'The “'.WhatsappMessages::label($cat, $key).'” message needs '.implode(' and ', $need).'. '
+                    .($callBack && in_array('date', $filled['missing'], true) ? 'Nothing was prepared.' : 'Add it to the lead first — nothing was prepared.')];
+            }
+            $out[] = $kind === 'customer'
+                ? self::recipient($l, 'customer', $l->client_name, $l->client_phone, $filled['text'], WhatsappMessages::label($cat, $key))
+                : self::recipient($l, 'partner', $l->partner->name, $l->partner->phone, $filled['text'], WhatsappMessages::label($cat, $key));
         }
 
         return ['recipients' => $out, 'problem' => null];
     }
 
-    private static function recipient(Lead $l, string $kind, string $name, string $phone, string $text): array
+    private static function recipient(Lead $l, string $kind, string $name, string $phone, string $text, string $label): array
     {
         return [
             'kind' => $kind,
@@ -551,34 +635,16 @@ final class LeadWorkflow
             // Demo records: the chat opens WITHOUT a recipient, so a fictional number is never messaged.
             'wa_number' => $l->is_demo ? null : config('action_hub.whatsapp.country_code', '91').$phone,
             'text' => $text,
+            'label' => $label,
         ];
     }
 
-    private static function customerText(Lead $l, ?string $when): string
+    /** Project name as stored: trimmed, single spaces, null when empty. */
+    public static function cleanProjectName(?string $value): ?string
     {
-        $code = (string) $l->status_code;
-        $line = match (true) {
-            $code === self::RECEIVED => 'We have received your enquiry. Our team will contact you shortly.',
-            str_ends_with($code, '-NP') => 'We tried to reach you but could not get through. Please let us know a convenient time to call you.',
-            str_ends_with($code, '-CALL-LATER') => 'As requested, we will call you back at a convenient time.',
-            $code === 'MSRMT-SCH' => "Your site measurement is scheduled for {$when}.",
-            $code === 'MSRMT-INC' => "Your site measurement was partly completed. The next visit is scheduled for {$when}.",
-            $code === 'MSRMT-DLY-RESCLD-ID' => "Due to internal constraints, your site measurement has been rescheduled to {$when}. We regret the inconvenience.",
-            $code === 'MSRMT-DLY-RESCLD-CD' => "As requested, your site measurement has been rescheduled to {$when}.",
-            $code === self::FULL => 'Your site measurement has been completed. Our team will share the quotation shortly.',
-            $code === 'MSRMT-ABRT-CL' => 'As requested, we have closed your enquiry. Please contact us whenever you would like to proceed.',
-            $code === 'MSRMT-ABRT-PV' => 'We are unable to proceed with your enquiry at this time. Thank you for considering Prestige Ventures.',
-            default => 'Thank you for your enquiry.',
-        };
+        $v = trim((string) preg_replace('/\s+/u', ' ', (string) $value));
 
-        return "Dear {$l->client_name},\n\n{$line}\n\nLead ID: {$l->lead_no}\n\nFor any changes, please contact us on WhatsApp at 6360474741.\n\nRegards,\nPrestige Ventures - Admin";
-    }
-
-    private static function partnerText(Lead $l, ?string $when): string
-    {
-        $schedule = in_array($l->status_code, self::SCHEDULED, true) && $when ? "\nMeasurement: {$when}" : '';
-
-        return "Dear {$l->partner->name},\n\nUpdate on your referral {$l->client_name} (Lead ID: {$l->lead_no}):\nStatus: ".self::label($l->status_code)."{$schedule}\n\nThank you for the referral.\n\nRegards,\nPrestige Ventures - Admin";
+        return $v === '' ? null : mb_substr($v, 0, 255);
     }
 
     /** Recorded when drafts are prepared (who, which recipient kinds) — never numbers or message text. */
